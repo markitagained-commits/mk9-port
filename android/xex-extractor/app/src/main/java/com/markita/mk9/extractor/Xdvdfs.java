@@ -115,12 +115,17 @@ public final class Xdvdfs {
     }
 
     /**
-     * Looks up a name in the root directory, case-insensitively. Entries form a binary tree: each holds the offsets
-     * (in 4-byte units) of its left and right subtrees; the whole tree is walked (no reliance on its sort order).
+     * Reads one directory table. Entries form a binary tree: each holds the offsets (in 4-byte units) of its left and
+     * right subtrees; the whole tree is walked (no reliance on its sort order).
      */
-    public Entry findInRoot(String wanted) throws IOException, XdvdfsException {
-        byte[] table = readAt(ch, partition + rootSector * SECTOR, (int) rootSize);
-        if (table.length < 14) throw new XdvdfsException(Kind.DAMAGED, "The root directory is truncated.");
+    public java.util.List<Entry> listDirectory(long sector, long size) throws IOException, XdvdfsException {
+        if (size == 0) return new java.util.ArrayList<>();
+        if (size > MAX_DIRECTORY_BYTES || partition + sector * SECTOR + size > ch.size()) {
+            throw new XdvdfsException(Kind.DAMAGED, "A directory points outside the image (truncated or damaged ISO?).");
+        }
+        byte[] table = readAt(ch, partition + sector * SECTOR, (int) size);
+        java.util.List<Entry> out = new java.util.ArrayList<>();
+        if (table.length < 14) return out;
         ByteBuffer t = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
         Set<Integer> seen = new HashSet<>();
         ArrayDeque<Integer> stack = new ArrayDeque<>();
@@ -131,24 +136,97 @@ public final class Xdvdfs {
             int left = t.getShort(off) & 0xFFFF;
             int right = t.getShort(off + 2) & 0xFFFF;
             if (left == 0xFFFF && right == 0xFFFF) continue;   // padding, not an entry
-            long sector = t.getInt(off + 4) & 0xFFFFFFFFL;
-            long size = t.getInt(off + 8) & 0xFFFFFFFFL;
+            long esector = t.getInt(off + 4) & 0xFFFFFFFFL;
+            long esize = t.getInt(off + 8) & 0xFFFFFFFFL;
             int attrs = table[off + 12] & 0xFF;
             int nameLen = table[off + 13] & 0xFF;
             if (left != 0 && left != 0xFFFF) stack.push(left * 4);
             if (right != 0 && right != 0xFFFF) stack.push(right * 4);
             if (nameLen == 0 || off + 14 + nameLen > table.length) continue;
             String name = new String(table, off + 14, nameLen, StandardCharsets.ISO_8859_1);
-            if (name.equalsIgnoreCase(wanted)) {
-                Entry e = new Entry(name, sector, size, (attrs & ATTR_DIRECTORY) != 0);
-                if (e.isDirectory) continue;
-                if (offsetOf(e) + e.size > ch.size()) {
-                    throw new XdvdfsException(Kind.DAMAGED, name + " runs past the end of the image (truncated ISO?).");
-                }
-                return e;
+            out.add(new Entry(name, esector, esize, (attrs & ATTR_DIRECTORY) != 0));
+        }
+        out.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
+        return out;
+    }
+
+    public java.util.List<Entry> listRoot() throws IOException, XdvdfsException {
+        if (rootSize < 14) throw new XdvdfsException(Kind.DAMAGED, "The root directory is truncated.");
+        return listDirectory(rootSector, rootSize);
+    }
+
+    /** Looks up a file name in the root directory, case-insensitively. */
+    public Entry findInRoot(String wanted) throws IOException, XdvdfsException {
+        for (Entry e : listRoot()) {
+            if (e.isDirectory || !e.name.equalsIgnoreCase(wanted)) continue;
+            if (offsetOf(e) + e.size > ch.size()) {
+                throw new XdvdfsException(Kind.DAMAGED, e.name + " runs past the end of the image (truncated ISO?).");
             }
+            return e;
         }
         throw new XdvdfsException(Kind.NOT_FOUND, wanted + " was not found in the disc's root directory.");
+    }
+
+    /** A file with its path from the root ("Asset/Engine.xxx"). */
+    public static final class PathEntry {
+        public final String path;
+        public final Entry entry;
+        PathEntry(String path, Entry entry) { this.path = path; this.entry = entry; }
+    }
+
+    /**
+     * Every file under the directory dirPath ("" = root; case-insensitive, '/'-separated), subdirectories included,
+     * whose name ends with suffix (case-insensitive). Ordered by path, case-insensitively, as a sorted glob would be
+     * close to; the order does not change which containers are found, only which duplicate is kept (all are equal).
+     * Returns null when dirPath does not exist.
+     */
+    public java.util.List<PathEntry> findFiles(String dirPath, String suffix) throws IOException, XdvdfsException {
+        long sec = rootSector, sz = rootSize;
+        String prefix = "";
+        if (!dirPath.isEmpty()) {
+            for (String part : dirPath.split("/")) {
+                Entry hit = null;
+                for (Entry e : listDirectory(sec, sz)) if (e.isDirectory && e.name.equalsIgnoreCase(part)) hit = e;
+                if (hit == null) return null;
+                sec = hit.sector; sz = hit.size;
+                prefix += hit.name + "/";
+            }
+        }
+        java.util.List<PathEntry> out = new java.util.ArrayList<>();
+        walk(sec, sz, prefix, suffix.toLowerCase(java.util.Locale.ROOT), out, 0, new HashSet<>());
+        out.sort((a, b) -> a.path.compareToIgnoreCase(b.path));
+        return out;
+    }
+
+    private void walk(long sec, long sz, String prefix, String suffix, java.util.List<PathEntry> out, int depth,
+                      Set<Long> visited) throws IOException, XdvdfsException {
+        if (depth > 32 || !visited.add(sec)) return;       // damaged images: no loops
+        for (Entry e : listDirectory(sec, sz)) {
+            if (e.isDirectory) {
+                walk(e.sector, e.size, prefix + e.name + "/", suffix, out, depth + 1, visited);
+            } else if (e.name.toLowerCase(java.util.Locale.ROOT).endsWith(suffix)) {
+                if (offsetOf(e) + e.size > ch.size()) {
+                    throw new XdvdfsException(Kind.DAMAGED, prefix + e.name + " runs past the end of the image "
+                            + "(truncated ISO?).");
+                }
+                out.add(new PathEntry(prefix + e.name, e));
+            }
+        }
+    }
+
+    /** Positional reads of one file of the image, for Ue3ShaderScan (files are contiguous in XDVDFS). */
+    public Ue3ShaderScan.Source source(Entry e) {
+        final long base = offsetOf(e), size = e.size;
+        return new Ue3ShaderScan.Source() {
+            @Override public long size() { return size; }
+            @Override public void readFully(long pos, byte[] dst, int off, int len) throws IOException {
+                ByteBuffer b = ByteBuffer.wrap(dst, off, len);
+                while (b.hasRemaining()) {
+                    int n = ch.read(b, base + pos + (b.position() - off));
+                    if (n <= 0) throw new IOException("Unexpected end of image inside " + e.name);
+                }
+            }
+        };
     }
 
     public Entry findDefaultXex() throws IOException, XdvdfsException { return findInRoot("default.xex"); }

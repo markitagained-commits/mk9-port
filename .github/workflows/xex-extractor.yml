@@ -1,11 +1,13 @@
 # xex-extractor (2026-11-28): the tiny standalone "MK9 XEX Extractor" APK (android/xex-extractor/), debug-signed.
-# Contains no game data. Uploaded as an artifact and published to the release tagged xex-extractor.
+# Contains no game data. 2026-11-28: also extracts the shader containers (mk9_shaders.bin); CI checks the Java scanner
+# against shaders/tools/ue3_shader_scan.cpp on synthetic packages first. Uploaded as an artifact and published to the release tagged xex-extractor.
 name: XEX Extractor APK
 
 on:
   push:
     branches: [xex-extractor]
-    paths: ['android/xex-extractor/**', '.github/workflows/xex-extractor.yml', 'tools/make_test_iso.py']
+    paths: ['android/xex-extractor/**', '.github/workflows/xex-extractor.yml', 'tools/make_test_iso.py',
+            'tools/mk9_shaders_import.py', 'shaders/tools/ue3_shader_scan.cpp']
   workflow_dispatch:
 
 permissions:
@@ -27,6 +29,10 @@ jobs:
           java-version: '17'
       - name: XDVDFS parser unit test (host JVM, synthetic ISOs)
         run: bash android/xex-extractor/test/run_tests.sh
+      - name: Shader scanner test (Java port == shaders/tools/ue3_shader_scan.cpp on synthetic LZO packages)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends liblzo2-2 >/dev/null
+          bash android/xex-extractor/test/run_shader_tests.sh
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
@@ -44,7 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="MK9 XEX Extractor, debug-signed, built from ${GITHUB_SHA} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Contains no game data. Install, tap Pick ISO, choose your Xbox 360 .iso; default.xex is saved to Downloads."
+          notes="MK9 XEX Extractor, debug-signed, built from ${GITHUB_SHA} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Contains no game data. Install, tap Extract default.xex, Extract shaders or Extract both, choose your Xbox 360 .iso; default.xex and/or mk9_shaders.bin are saved to Downloads."
           gh release delete xex-extractor --cleanup-tag -y || true
           gh release create xex-extractor mk9-xex-extractor.apk --target "$GITHUB_SHA" \
             --title "MK9 XEX Extractor (debug APK)" --notes "$notes" --prerelease
