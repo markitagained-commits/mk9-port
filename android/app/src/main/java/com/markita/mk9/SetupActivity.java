@@ -99,7 +99,8 @@ public class SetupActivity extends Activity {
 
     private void startGame() {
         new File(dataDir, "cache/setup_needed.txt").delete();
-        startActivity(new Intent(this, MK9Activity.class));
+        // By name: MK9Activity extends SDL's SDLActivity (fetched sources), so this file compiles on its own in CI.
+        startActivity(new Intent().setClassName(this, "com.markita.mk9.MK9Activity"));
         finish();
     }
 
@@ -228,6 +229,7 @@ public class SetupActivity extends Activity {
 
     /** Thrown with a message for the player. */
     static final class SetupError extends Exception {
+        private static final long serialVersionUID = 1L;
         SetupError(String m) { super(m); }
     }
 
@@ -267,6 +269,7 @@ public class SetupActivity extends Activity {
     }
 
     static final class VersionMismatch extends Exception {
+        private static final long serialVersionUID = 1L;
         VersionMismatch(String m) { super(m); }
     }
 
