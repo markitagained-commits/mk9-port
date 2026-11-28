@@ -42,7 +42,10 @@ jobs:
 
       - name: Fetch third-party sources
         if: steps.thirdparty.outputs.cache-hit != 'true'
-        run: python3 tools/fetch_thirdparty.py
+        run: |
+          # GitHub sometimes answers a runner's first clone of another repository with 403; retry with a pause.
+          for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && exit 0; echo "retry $i"; sleep $((i * 20)); done
+          exit 1
 
       - name: NDK and tools
         run: |
@@ -104,7 +107,9 @@ jobs:
       - name: Tools and the game's code
         if: env.MK9_XEX_URL != ''
         run: |
-          [ -d sdk/thirdparty/sdl3 ] || python3 tools/fetch_thirdparty.py
+          if [ ! -d sdk/thirdparty/sdl3 ]; then
+            for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && break; sleep $((i * 20)); done
+          fi
           sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang-18 libx11-xcb-dev libwayland-dev
           echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
