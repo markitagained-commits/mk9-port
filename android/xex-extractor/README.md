@@ -33,3 +33,10 @@ python3 tools/mk9_shaders_import.py mk9_shaders.bin --out out/renut_shader_dump
 
 MK9 (Komplete Edition) expectations: 1,184 packages, 4,219,240,448 bytes; the C++ tool found 6,381 chunks, 0 bad
 blocks, 73,170 containers seen, 19,005 distinct (docs/mk9-notes.md).
+
+## Disclaimer
+
+Unofficial fan tool, licensed GPL-3.0 like the rest of this repository. Not affiliated with, endorsed by, or connected
+to Warner Bros. Entertainment, Warner Bros. Games, NetherRealm Studios, Microsoft, or any parent company or partner.
+It contains no game content; it only reads a disc image you already own, on your own device, for your personal use.
+All trademarks belong to their respective owners.
