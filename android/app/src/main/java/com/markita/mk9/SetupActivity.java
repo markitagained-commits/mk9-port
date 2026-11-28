@@ -67,6 +67,9 @@ public class SetupActivity extends Activity {
     private Button pickFolder;
     private Button resume;
     private Button cancel;
+    private Button play;
+    private Button settings;
+    private Button gameFiles;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private volatile boolean busy;
@@ -89,7 +92,7 @@ public class SetupActivity extends Activity {
             final boolean marker = new File(dataDir, "cache/setup_needed.txt").exists();
             ui.post(() -> {
                 if (problems.isEmpty() && !marker) {
-                    startGame();
+                    showHome();
                 } else {
                     showSetup(problems);
                 }
@@ -104,7 +107,26 @@ public class SetupActivity extends Activity {
         finish();
     }
 
+    /** Files complete: Play, the settings, or the game files again. */
+    private void showHome() {
+        title.setText("MK Komplete");
+        setStatus("Ready. Settings apply when the game starts.");
+        pickIso.setVisibility(View.GONE);
+        pickFolder.setVisibility(View.GONE);
+        resume.setVisibility(View.GONE);
+        play.setVisibility(View.VISIBLE);
+        gameFiles.setVisibility(View.VISIBLE);
+        progress.setVisibility(View.GONE);
+        play.requestFocus();  // a controller's A starts the game
+    }
+
     private void showSetup(List<String> problems) {
+        title.setText("MK Komplete: game files");
+        pickIso.setVisibility(View.VISIBLE);
+        pickFolder.setVisibility(View.VISIBLE);
+        play.setVisibility(View.GONE);
+        gameFiles.setVisibility(View.GONE);
+        progress.setVisibility(View.VISIBLE);
         StringBuilder sb = new StringBuilder();
         if (!new File(gameRoot, "default.xex").exists() && !new File(gameRoot, "Default.xex").exists()) {
             sb.append("The game files are not installed yet.\n\n");
@@ -463,9 +485,10 @@ public class SetupActivity extends Activity {
         final long totalAll = total;
         ui.post(() -> {
             busy = false;
+            cancel.setVisibility(View.GONE);
+            showHome();
             setStatus("Done: " + items.size() + " files, " + String.format(Locale.ROOT, "%.2f GB", totalAll / 1e9)
-                    + ". You can delete the .iso now. Starting the game...");
-            ui.postDelayed(this::startGame, 1200);
+                    + ". You can delete the .iso now.");
         });
     }
 
@@ -506,6 +529,7 @@ public class SetupActivity extends Activity {
     private void setStatus(String s) { status.setText(s); }
 
     private void setButtons(boolean on) {
+        settings.setEnabled(on);
         pickIso.setEnabled(on);
         pickFolder.setEnabled(on);
         resume.setEnabled(on);
@@ -553,6 +577,14 @@ public class SetupActivity extends Activity {
         progress.setMax(1000);
         col.addView(progress, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14)));
 
+        play = button("Play", v -> startGame());
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        play.setMinHeight(dp(72));
+        settings = button("Graphics & performance", v -> startActivity(new Intent(this, SettingsActivity.class)));
+        gameFiles = button("Game files", v -> showSetup(checkInstalled()));
+        play.setVisibility(View.GONE);
+        gameFiles.setVisibility(View.GONE);
+        col.addView(play);
         pickIso = button("Pick my .iso", v -> pickIso());
         pickFolder = button("Pick an extracted folder", v -> pickFolder());
         resume = button("Resume the last extraction", v -> resumeSaved());
@@ -563,6 +595,8 @@ public class SetupActivity extends Activity {
         col.addView(pickFolder);
         col.addView(resume);
         col.addView(cancel);
+        col.addView(settings);
+        col.addView(gameFiles);
 
         TextView note = new TextView(this);
         note.setText("Files go to Android/data/com.markita.mk9/files/game_root. No storage permission is used: you "

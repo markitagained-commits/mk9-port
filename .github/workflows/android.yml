@@ -120,13 +120,18 @@ jobs:
             android/app/src/main/java/com/markita/mk9/SetupActivity.java \
             android/app/src/main/java/com/markita/mk9/IsoImage.java \
             android/app/src/main/java/com/markita/mk9/XexInfo.java \
-            android/app/src/main/java/com/markita/mk9/TestAccess.java
+            android/app/src/main/java/com/markita/mk9/TestAccess.java \
+            android/app/src/main/java/com/markita/mk9/Mk9Config.java \
+            android/app/src/main/java/com/markita/mk9/SettingsActivity.java
       - name: Extractor on a synthetic image
         run: |
           python3 tools/make_test_iso.py out/test.iso
           javac -d out/setup-test -cp "$ANDROID_HOME/platforms/android-35/android.jar:out/setup-ui" \
             android/test/IsoImageTest.java
           java -cp "out/setup-test:out/setup-ui:$ANDROID_HOME/platforms/android-35/android.jar" IsoImageTest out/test.iso
+          # MK9Activity needs SDL's Java (fetched): compiled with stubs of the two SDL types it uses.
+          javac -d out/mk9activity -cp "$ANDROID_HOME/platforms/android-35/android.jar:out/setup-ui" \
+            android/test/sdl_stubs/org/libsdl/app/SDLActivity.java android/app/src/main/java/com/markita/mk9/MK9Activity.java
           python3 tools/extract_iso.py out/test.iso --list
 
   apk:

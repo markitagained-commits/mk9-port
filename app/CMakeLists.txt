@@ -97,7 +97,7 @@ if(NOT REXGLUE_PLATFORM_SWITCH)
 endif()
 if(ANDROID)
     # android-port: low / medium / high quality presets picked from the phone (mk9_quality_preset).
-    list(APPEND MK9_SOURCES src/mk9_android_presets.cpp)
+    list(APPEND MK9_SOURCES src/mk9_android_presets.cpp src/mk9_android_jni.cpp)
 endif()
 
 # Diagnostic builds only (temporary hooks generated under out/diag): extra sources, empty by default.

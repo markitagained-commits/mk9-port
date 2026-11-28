@@ -3,6 +3,20 @@
 package com.markita.mk9;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.os.BatteryManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.view.Gravity;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.util.Locale;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
@@ -39,8 +53,10 @@ public class MK9Activity extends SDLActivity {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             window.setAttributes(lp);
         }
-        // Clocks the device can hold for a long session instead of bursting and throttling (where supported).
-        if (Build.VERSION.SDK_INT >= 24) {
+        SharedPreferences settings = getSharedPreferences(SettingsActivity.PREFS, MODE_PRIVATE);
+        // Clocks the device can hold for a long session instead of bursting and throttling (where supported); the
+        // settings screen can turn it off.
+        if (Build.VERSION.SDK_INT >= 24 && settings.getBoolean(SettingsActivity.PREF_SUSTAINED, true)) {
             try {
                 window.setSustainedPerformanceMode(true);
             } catch (Throwable ignored) {
@@ -63,6 +79,76 @@ public class MK9Activity extends SDLActivity {
         if (vibrator != null && vibrator.hasVibrator() && Build.VERSION.SDK_INT >= 29) {
             tick = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK);
         }
+        if (settings.getBoolean(SettingsActivity.PREF_OVERLAY, false)) {
+            startPerformanceOverlay();
+        }
+    }
+
+    // ---- Performance overlay (settings screen): game FPS, the app's resident memory, the phone's temperature ----
+
+    /** Frames the game presented per second since the last call (src/mk9_android_jni.cpp). */
+    private static native float nativeGameFps();
+
+    private final Handler overlayHandler = new Handler(Looper.getMainLooper());
+    private TextView overlay;
+
+    private void startPerformanceOverlay() {
+        overlay = new TextView(this);
+        overlay.setTextColor(Color.rgb(255, 240, 160));
+        overlay.setShadowLayer(3f, 1f, 1f, Color.BLACK);
+        overlay.setTextSize(12);
+        overlay.setPadding(16, 8, 16, 8);
+        overlay.setBackgroundColor(Color.argb(90, 0, 0, 0));
+        overlay.setFocusable(false);
+        overlay.setClickable(false);
+        addContentView(overlay, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+        overlayHandler.post(new Runnable() {
+            @Override public void run() {
+                updateOverlay();
+                overlayHandler.postDelayed(this, 1000);
+            }
+        });
+    }
+
+    private void updateOverlay() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append(String.format(Locale.ROOT, "%.0f fps", nativeGameFps()));
+        } catch (UnsatisfiedLinkError e) {
+            sb.append("-- fps");
+        }
+        long rssKb = residentKb();
+        if (rssKb > 0) sb.append(String.format(Locale.ROOT, "  RAM %d MB", rssKb / 1024));
+        Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (battery != null) {
+            int t = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+            if (t != Integer.MIN_VALUE) sb.append(String.format(Locale.ROOT, "  %.1f\u00B0C", t / 10f));
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                int st = pm.getCurrentThermalStatus();
+                if (st >= PowerManager.THERMAL_STATUS_MODERATE) {
+                    sb.append(st >= PowerManager.THERMAL_STATUS_SEVERE ? "  THROTTLING" : "  warm");
+                }
+            }
+        }
+        overlay.setText(sb);
+    }
+
+    /** VmRSS from /proc/self/status (cheap, no binder call). */
+    private static long residentKb() {
+        try (BufferedReader r = new BufferedReader(new FileReader("/proc/self/status"))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) {
+                    return Long.parseLong(line.replaceAll("[^0-9]", ""));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
     }
 
     @Override

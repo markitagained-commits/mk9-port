@@ -22,7 +22,8 @@ file(READ "${_mk9_app}/mk9_android.toml" MK9_PLAYER_CONFIG)
 file(READ "${_mk9_app}/mk9_game_files.txt" MK9_GAME_FILES)
 configure_file("${_mk9_app}/src/mk9_builtin_config.h.in" "${CMAKE_CURRENT_BINARY_DIR}/builtin_config/mk9_builtin_config.h"
                @ONLY)
-add_library(mk9_android_sources OBJECT "${_mk9_app}/src/mk9_file_check.cpp" "${_mk9_app}/src/mk9_android_presets.cpp")
+add_library(mk9_android_sources OBJECT "${_mk9_app}/src/mk9_file_check.cpp" "${_mk9_app}/src/mk9_android_presets.cpp"
+            "${_mk9_app}/src/mk9_android_jni.cpp")
 target_include_directories(mk9_android_sources PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/builtin_config")
 target_compile_definitions(mk9_android_sources PRIVATE MK9_BUILTIN_CONFIG=1)
 target_link_libraries(mk9_android_sources PRIVATE rexruntime SDL3::SDL3)

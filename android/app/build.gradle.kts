@@ -14,7 +14,7 @@ val sdlJava = File(repoRoot, "sdk/thirdparty/sdl3/android-project/app/src/main/j
 val gameFileListDir = layout.buildDirectory.dir("generated/mk9_assets").get().asFile
 
 val copyGameFileList by tasks.registering(Copy::class) {
-    from(File(repoRoot, "app/mk9_game_files.txt"))
+    from(File(repoRoot, "app/mk9_game_files.txt"), File(repoRoot, "app/mk9_android.toml"))
     into(gameFileListDir)
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(copyGameFileList) }
@@ -49,7 +49,8 @@ android {
     }
 
     sourceSets["main"].java.srcDirs(sdlJava, "src/main/java")
-    // The game file list (sizes and hashes, no game data) for SetupActivity's check: app/mk9_game_files.txt.
+    // The game file list (sizes and hashes, no game data) for SetupActivity's check, and the player's mk9.toml template
+    // for the settings screen (Mk9Config): app/mk9_game_files.txt, app/mk9_android.toml.
     sourceSets["main"].assets.srcDirs(gameFileListDir)
 
     externalNativeBuild {
