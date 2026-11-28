@@ -8,11 +8,14 @@
  * "high" forces it. Any key the player sets in mk9.toml wins over the preset, key by key (the preset only fills
  * keys still at their default).
  *
- *              low                  medium             high
- *   render     480p (renut)         720p               720p
- *   fps cap    30                   60                 60
- *   GPU budget 256 MB               384 MB             512 MB (the Switch's mk9_deko3d_memory_budget_mb)
- *   reserve    96 MB                128 MB             192 MB (banjo_renut_textures_reserve_mb)
+ *              low          low720         medium         high
+ *   render     480p (renut) 720p           720p           720p
+ *   fps cap    30           30             60             60
+ *   GPU budget 256 MB       320 MB         384 MB         512 MB (the Switch's mk9_deko3d_memory_budget_mb)
+ *   reserve    96 MB        112 MB         128 MB         192 MB (banjo_renut_textures_reserve_mb)
+ *
+ * low720 ("Low 720p30", 2026-11-28): the low tier's 30 fps at 720p, for 4 GB phones whose GPU holds 720p at 30
+ * (fill rate halves at 30 fps); chosen by hand or from the settings menu, never by auto.
  *   MSAA       off                  off                off (the game's own; 2x is a manual option)
  *
  * Auto: RAM <= 4.5 GB, or a SoC known to carry a 2-core Mali/PowerVR class GPU -> low; RAM <= 6.5 GB -> medium;
@@ -37,9 +40,9 @@
 
 REXCVAR_DEFINE_STRING(mk9_quality_preset, "auto", "MK9/Android",
                       "Quality preset: auto (from the phone's RAM and SoC at each start), low (480p, 30 fps cap, "
-                      "256 MB GPU budget), medium (720p, 60 fps, 384 MB) or high (720p, 60 fps, 512 MB). Keys set "
+                      "256 MB GPU budget), low720 (720p, 30 fps cap, 320 MB), medium (720p, 60 fps, 384 MB) or high (720p, 60 fps, 512 MB). Keys set "
                       "in mk9.toml win over the preset")
-    .allowed({"auto", "low", "medium", "high"});
+    .allowed({"auto", "low", "low720", "medium", "high"});
 
 namespace mk9::android {
 
@@ -108,6 +111,7 @@ void ApplyQualityPreset() {
     int fps_cap, budget_mb, reserve_mb;
   };
   const Values v = preset == "low"      ? Values{"480p", 30, 256, 96}
+                   : preset == "low720" ? Values{"720p", 30, 320, 112}
                    : preset == "medium" ? Values{"720p", 60, 384, 128}
                                         : Values{"720p", 60, 512, 192};
   SetUnlessPlayerSet("renut_resolution", v.resolution);

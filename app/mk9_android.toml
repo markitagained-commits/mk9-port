@@ -1,8 +1,9 @@
 # Mortal Kombat Komplete Edition settings, read at start. This file lives in the app's files folder
 # (Android/data/com.markita.mk9/files/mk9.toml), next to game_root/ (your extracted disc), logs/ and cache/.
 
-# Quality: auto (picked from the phone's RAM and chip at each start), low, medium or high.
+# Quality: auto (picked from the phone's RAM and chip at each start), low, low720, medium or high.
 #   low    = 480p, 30 fps cap, 256 MB GPU memory (4 GB phones such as the Galaxy A16)
+#   low720 = 720p, 30 fps cap, 320 MB             (4 GB phones that hold 720p at 30)
 #   medium = 720p, 60 fps,     384 MB
 #   high   = 720p, 60 fps,     512 MB (the Switch build's settings)
 mk9_quality_preset = "auto"
