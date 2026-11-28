@@ -4,7 +4,8 @@
 set -euo pipefail
 T=out/xex-test; rm -rf "$T"; mkdir -p "$T/classes"
 SRC=android/xex-extractor
-javac -d "$T/classes" $SRC/app/src/main/java/com/markita/mk9/extractor/Xdvdfs.java $SRC/test/XdvdfsTest.java
+javac -d "$T/classes" $SRC/app/src/main/java/com/markita/mk9/extractor/Xdvdfs.java \
+  $SRC/app/src/main/java/com/markita/mk9/extractor/Ue3ShaderScan.java $SRC/test/XdvdfsTest.java
 python3 tools/make_test_iso.py "$T/xgd2.iso"
 python3 -c "import sys; sys.path.insert(0,'tools'); import make_test_iso as m; open('$T/expected.xex','wb').write(m.fake_xex())"
 # Other partition layouts: the same generator with another base offset.
