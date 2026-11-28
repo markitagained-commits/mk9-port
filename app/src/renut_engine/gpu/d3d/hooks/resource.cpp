@@ -148,6 +148,16 @@ u32 AtomicAddGuest(u32 va, u32 delta) {
   auto *p = GuestPtr<u32>(va);
   if (!p)
     return 0;
+#if defined(__ANDROID__)
+  // NDK libc++ has no std::atomic_ref; same orders through the builtins.
+  u32 raw = __atomic_load_n(p, __ATOMIC_RELAXED);
+  for (;;) {
+    const u32 old = __builtin_bswap32(raw);
+    if (__atomic_compare_exchange_n(p, &raw, __builtin_bswap32(old + delta), true,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return old;
+  }
+#else
   std::atomic_ref<u32> word(*p);
   u32 raw = word.load(std::memory_order_relaxed);
   for (;;) {
@@ -156,6 +166,7 @@ u32 AtomicAddGuest(u32 va, u32 delta) {
                                    std::memory_order_acq_rel))
       return old;
   }
+#endif
 }
 
 // ---------------------------------------------------------------------------
