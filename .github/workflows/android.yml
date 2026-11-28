@@ -2,7 +2,9 @@
 #
 #  sdk     Always. Builds the ReXGlue runtime (rexruntime, the Xenos GPU plugin, SDL3, the on-screen pad) with the NDK
 #          for Android: proof the platform layer compiles. Uses nothing from the game.
-#  apk     Only when the repository secret MK9_XEX_URL is set (a private link to YOUR default.xex) and, for Renut's
+#  setup-ui Always. The first-start setup screen (ISO picker / extractor) compiled, and run on a synthetic image.
+#  apk     Only when the repository secret MK9_XEX_URL (a private link to YOUR default.xex) or MK9_ISO_URL (to your
+#          .iso: default.xex is extracted from it and the image deleted) is set and, for Renut's
 #          shaders, MK9_RENUT_SHADER_CACHE_URL (a private link to out/pc/renut_gpu/shader_cache.cpp from your PC
 #          build). Runs codegen and builds the APK. Game code and shaders end up inside the APK, so it is NOT uploaded
 #          unless you ask with the upload_apk input: artifacts of a public repository can be downloaded by anyone
@@ -134,20 +136,24 @@ jobs:
     needs: sdk
     env:
       MK9_XEX_URL: ${{ secrets.MK9_XEX_URL }}
+      MK9_ISO_URL: ${{ secrets.MK9_ISO_URL }}
       MK9_RENUT_SHADER_CACHE_URL: ${{ secrets.MK9_RENUT_SHADER_CACHE_URL }}
+      # Either secret gives the job the game's executable: MK9_XEX_URL (default.xex itself) or MK9_ISO_URL (your .iso;
+      # only default.xex is taken from it, the image is deleted right away). Nothing from either is uploaded.
+      HAVE_XEX: ${{ secrets.MK9_XEX_URL != '' || secrets.MK9_ISO_URL != '' }}
     steps:
       - name: Skip without the secret
-        if: env.MK9_XEX_URL == ''
-        run: echo "MK9_XEX_URL is not set; the full APK needs your own default.xex (docs/android.md)."
+        if: env.HAVE_XEX != 'true'
+        run: echo "Neither MK9_XEX_URL nor MK9_ISO_URL is set; the full APK needs your own default.xex (docs/android.md)."
       - uses: actions/checkout@v4
-        if: env.MK9_XEX_URL != ''
+        if: env.HAVE_XEX == 'true'
       - uses: actions/cache/restore@v4
-        if: env.MK9_XEX_URL != ''
+        if: env.HAVE_XEX == 'true'
         with:
           path: sdk/thirdparty
           key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
       - name: Tools and the game's code
-        if: env.MK9_XEX_URL != ''
+        if: env.HAVE_XEX == 'true'
         run: |
           git checkout -- sdk/thirdparty
           if [ ! -d sdk/thirdparty/sdl3 ]; then
@@ -157,8 +163,20 @@ jobs:
           echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           mkdir -p assets/game_root
-          # Never echo the URL; the file stays in the runner (assets/ is ignored by git).
-          curl -fsSL "$MK9_XEX_URL" -o assets/game_root/default.xex
+          # Never echo the URLs; the files stay in the runner (assets/ is ignored by git) and are never uploaded.
+          if [ -n "$MK9_XEX_URL" ]; then
+            curl -fsSL "$MK9_XEX_URL" -o assets/game_root/default.xex
+          else
+            # The whole image (~7.8 GB) to the runner's scratch disk, default.xex out of it, the image deleted.
+            iso="$RUNNER_TEMP/mk9.iso"
+            curl -fsSL "$MK9_ISO_URL" -o "$iso"
+            python3 tools/extract_iso.py "$iso" --xex-only -o "$RUNNER_TEMP/mk9_xex" > /dev/null
+            rm -f "$iso"
+            mv "$RUNNER_TEMP/mk9_xex/default.xex" assets/game_root/default.xex
+            rm -rf "$RUNNER_TEMP/mk9_xex"
+          fi
+          # The title and version this tree's manifest was made from (575207FD, 0.0.0.8); a mismatch is a warning.
+          python3 tools/extract_iso.py assets/game_root/default.xex --info | grep -E "Title ID|Version|>>"
           cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 \
             -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
             -DREXGLUE_ENABLE_TRACY=OFF
@@ -166,23 +184,26 @@ jobs:
           bash tools/codegen.sh
           cmake -S sdk/thirdparty/glslang -B out/glslang -G Ninja -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF
           ninja -C out/glslang glslangValidator
+      - name: No shader cache
+        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL == ''
+        run: echo "::warning::MK9_RENUT_SHADER_CACHE_URL is not set; codegen ran, the APK is not built (docs/android.md, Shaders)."
       - name: Renut's shader cache
-        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != ''
         run: |
           mkdir -p out/pc/renut_gpu
           curl -fsSL "$MK9_RENUT_SHADER_CACHE_URL" -o out/pc/renut_gpu/shader_cache.cpp
       - uses: gradle/actions/setup-gradle@v4
-        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != ''
         with:
           gradle-version: '8.11.1'
       - name: APK
-        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != ''
         working-directory: android
         run: |
           gradle --no-daemon assembleRelease
           ls -la app/build/outputs/apk/release/
       - uses: actions/upload-artifact@v4
-        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != '' && github.event_name == 'workflow_dispatch' && inputs.upload_apk
+        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != '' && github.event_name == 'workflow_dispatch' && inputs.upload_apk
         with:
           name: mk9-android-apk
           path: android/app/build/outputs/apk/release/*.apk
