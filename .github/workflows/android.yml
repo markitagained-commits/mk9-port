@@ -1,14 +1,14 @@
-# android-port (2026-11-28): Android (arm64-v8a) builds.
+# android-port (2026-11-28): Android (arm64-v8a) builds. None of them uses game files.
 #
-#  sdk     Always. Builds the ReXGlue runtime (rexruntime, the Xenos GPU plugin, SDL3, the on-screen pad) with the NDK
-#          for Android: proof the platform layer compiles. Uses nothing from the game.
-#  setup-ui Always. The first-start setup screen (ISO picker / extractor) compiled, and run on a synthetic image.
-#  apk     Only when the repository secret MK9_XEX_URL (a private link to YOUR default.xex) or MK9_ISO_URL (to your
-#          .iso: default.xex is extracted from it and the image deleted) is set and, for Renut's
-#          shaders, MK9_RENUT_SHADER_CACHE_URL (a private link to out/pc/renut_gpu/shader_cache.cpp from your PC
-#          build). Runs codegen and builds the APK. Game code and shaders end up inside the APK, so it is NOT uploaded
-#          unless you ask with the upload_apk input: artifacts of a public repository can be downloaded by anyone
-#          signed in to GitHub. Nothing generated is ever committed (.gitignore).
+#  sdk      The ReXGlue runtime for Android (rexruntime, the Xenos GPU plugin, SDL3, the on-screen pad): proof the
+#           platform layer compiles.
+#  setup-ui The launcher (setup screen / extractor, settings, game module import) compiled, and the extractor run on a
+#           synthetic image.
+#  apk      The public, code-free APK: libmain.so (runtime, renderer, touch pad, launcher) with NO code generated from
+#           default.xex and no data from the disc. The game is libmk9game.so, which each player builds from their own
+#           disc on their own machine (tools/build_game_module.sh) and imports in the launcher
+#           (docs/android-game-module.md). The APK is uploaded as an artifact and, on pushes to android-port, as the
+#           rolling prerelease android-latest. No secret is needed, and no game file is ever downloaded here.
 name: Android
 
 on:
@@ -18,11 +18,10 @@ on:
   pull_request:
     paths-ignore: ['docs/**', '**.md']
   workflow_dispatch:
-    inputs:
-      upload_apk:
-        description: 'Upload the APK as an artifact (it contains code and shaders generated from your game; public repo artifacts are visible to any GitHub user)'
-        type: boolean
-        default: false
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   NDK_VERSION: 27.2.12479018
@@ -122,7 +121,8 @@ jobs:
             android/app/src/main/java/com/markita/mk9/XexInfo.java \
             android/app/src/main/java/com/markita/mk9/TestAccess.java \
             android/app/src/main/java/com/markita/mk9/Mk9Config.java \
-            android/app/src/main/java/com/markita/mk9/SettingsActivity.java
+            android/app/src/main/java/com/markita/mk9/SettingsActivity.java \
+            android/app/src/main/java/com/markita/mk9/GameModule.java
       - name: Extractor on a synthetic image
         run: |
           python3 tools/make_test_iso.py out/test.iso
@@ -135,81 +135,106 @@ jobs:
           python3 tools/extract_iso.py out/test.iso --list
 
   apk:
-    name: Full APK (needs your default.xex)
+    name: Code-free APK (no game code)
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    needs: sdk
-    env:
-      MK9_XEX_URL: ${{ secrets.MK9_XEX_URL }}
-      MK9_ISO_URL: ${{ secrets.MK9_ISO_URL }}
-      MK9_RENUT_SHADER_CACHE_URL: ${{ secrets.MK9_RENUT_SHADER_CACHE_URL }}
-      # Either secret gives the job the game's executable: MK9_XEX_URL (default.xex itself) or MK9_ISO_URL (your .iso;
-      # only default.xex is taken from it, the image is deleted right away). Nothing from either is uploaded.
-      HAVE_XEX: ${{ secrets.MK9_XEX_URL != '' || secrets.MK9_ISO_URL != '' }}
+    timeout-minutes: 180
+    needs: setup-ui
+    permissions:
+      contents: write
     steps:
-      - name: Skip without the secret
-        if: env.HAVE_XEX != 'true'
-        run: echo "Neither MK9_XEX_URL nor MK9_ISO_URL is set; the full APK needs your own default.xex (docs/android.md)."
       - uses: actions/checkout@v4
-        if: env.HAVE_XEX == 'true'
-      - uses: actions/cache/restore@v4
-        if: env.HAVE_XEX == 'true'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Third-party sources (cached)
+        id: thirdparty
+        uses: actions/cache/restore@v4
         with:
           path: sdk/thirdparty
           key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
-      - name: Tools and the game's code
-        if: env.HAVE_XEX == 'true'
+      - name: Fetch third-party sources
         run: |
           git checkout -- sdk/thirdparty
           if [ ! -d sdk/thirdparty/sdl3 ]; then
-            for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && break; sleep $((i * 20)); done
+            ok=0
+            for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && { ok=1; break; }; echo "retry $i"; sleep $((i * 20)); done
+            [ "$ok" = 1 ]
           fi
-          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang-18 libx11-xcb-dev libwayland-dev
-          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-          mkdir -p assets/game_root
-          # Never echo the URLs; the files stay in the runner (assets/ is ignored by git) and are never uploaded.
-          if [ -n "$MK9_XEX_URL" ]; then
-            curl -fsSL "$MK9_XEX_URL" -o assets/game_root/default.xex
-          else
-            # The whole image (~7.8 GB) to the runner's scratch disk, default.xex out of it, the image deleted.
-            iso="$RUNNER_TEMP/mk9.iso"
-            curl -fsSL "$MK9_ISO_URL" -o "$iso"
-            python3 tools/extract_iso.py "$iso" --xex-only -o "$RUNNER_TEMP/mk9_xex" > /dev/null
-            rm -f "$iso"
-            mv "$RUNNER_TEMP/mk9_xex/default.xex" assets/game_root/default.xex
-            rm -rf "$RUNNER_TEMP/mk9_xex"
-          fi
-          # The title and version this tree's manifest was made from (575207FD, 0.0.0.8); a mismatch is a warning.
-          python3 tools/extract_iso.py assets/game_root/default.xex --info | grep -E "Title ID|Version|>>"
-          cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 \
-            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
-            -DREXGLUE_ENABLE_TRACY=OFF
-          cmake --build out/host --target rexglue
-          bash tools/codegen.sh
-          cmake -S sdk/thirdparty/glslang -B out/glslang -G Ninja -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF
-          ninja -C out/glslang glslangValidator
-      - name: No shader cache
-        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL == ''
-        run: echo "::warning::MK9_RENUT_SHADER_CACHE_URL is not set; codegen ran, the APK is not built (docs/android.md, Shaders)."
-      - name: Renut's shader cache
-        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+      - name: NDK and tools
         run: |
-          mkdir -p out/pc/renut_gpu
-          curl -fsSL "$MK9_RENUT_SHADER_CACHE_URL" -o out/pc/renut_gpu/shader_cache.cpp
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" "platforms;android-35" "build-tools;35.0.0" "cmake;3.31.6" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_VERSION=${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "MK9_CCACHE=1" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-apk-${{ github.sha }}
+          restore-keys: ccache-apk-
+      - name: glslangValidator (host)
+        run: |
+          cmake -S sdk/thirdparty/glslang -B out/glslang -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF \
+            -DGLSLANG_TESTS=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > /dev/null
+          ninja -C out/glslang glslangValidator
       - uses: gradle/actions/setup-gradle@v4
-        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != ''
         with:
           gradle-version: '8.11.1'
-      - name: APK
-        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+      - name: APK (libmain.so without game code)
         working-directory: android
         run: |
-          gradle --no-daemon assembleRelease
+          set -o pipefail
+          gradle --no-daemon assembleRelease 2>&1 | tee ../gradle.log
           ls -la app/build/outputs/apk/release/
+      - name: Errors (first 80)
+        if: failure()
+        run: grep -n "error:\|undefined symbol\|FAILED" gradle.log | head -80 || true
+      - name: No game code in the APK
+        run: |
+          tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          so=$(find out/android-gradle -name libmain.so -path "*arm64-v8a*" | head -1)
+          echo "checking $so"; ls -la "$so"
+          # The generated code defines PPCImageConfig / PPCFuncMappings and ~40,000 __imp__sub_X bodies. libmain.so may
+          # only have the loader's tiny trampolines of that name (one branch each).
+          if "$tools/llvm-nm" "$so" | grep -E " [TtDdRrBb] (PPCImageConfig|PPCFuncMappings|mk9game_get_module)$"; then
+            echo "::error::libmain.so contains generated game code"; exit 1
+          fi
+          big=$("$tools/llvm-nm" -S "$so" | python3 -c "import re,sys; print(sum(1 for l in sys.stdin if len(l.split())==4 and re.fullmatch(r'(__imp__)?sub_[0-9A-F]{8}', l.split()[3]) and int(l.split()[1],16) > 64))")
+          echo "guest-function symbols larger than a trampoline: $big"
+          [ "$big" -eq 0 ] || { echo "::error::libmain.so contains recompiled guest functions"; exit 1; }
+          "$tools/llvm-readelf" -d "$so" | grep -E "NEEDED|SONAME"
+          unzip -l android/app/build/outputs/apk/release/*.apk | grep -E "\.so$|assets/"
+      - name: Hook list (app/android/game_abi_hooks.txt) matches libmain.so
+        run: |
+          built=$(find out/android-gradle -name game_abi_hooks.txt -path "*android_game*" | head -1)
+          mkdir -p out/abi && cp "$built" out/abi/game_abi_hooks.txt
+          python3 tools/android_game_abi.py abi-id | tee out/abi/abi_id.txt
+          if ! diff -u app/android/game_abi_hooks.txt "$built"; then
+            echo "::error::app/android/game_abi_hooks.txt is out of date: commit the game-abi artifact's copy"; exit 1
+          fi
       - uses: actions/upload-artifact@v4
-        if: env.HAVE_XEX == 'true' && env.MK9_RENUT_SHADER_CACHE_URL != '' && github.event_name == 'workflow_dispatch' && inputs.upload_apk
+        if: always()
+        with:
+          name: game-abi
+          path: out/abi/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
         with:
           name: mk9-android-apk
           path: android/app/build/outputs/apk/release/*.apk
-          retention-days: 3
+          retention-days: 30
+      - name: Rolling prerelease android-latest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/android-port'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          cp "$apk" out/mk9-android.apk
+          notes="Code-free APK (no game code or data) from ${GITHUB_SHA}. ABI id $(cat out/abi/abi_id.txt). Build your game module (libmk9game.so) from your own disc with the same commit: docs/android-game-module.md."
+          gh release delete android-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create android-latest out/mk9-android.apk out/abi/game_abi_hooks.txt --prerelease \
+            --target "$GITHUB_SHA" --title "Android (code-free APK) ${GITHUB_SHA::7}" --notes "$notes"

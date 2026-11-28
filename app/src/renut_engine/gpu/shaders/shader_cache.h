@@ -51,7 +51,9 @@ struct ShaderLiteral {
   uint32_t reg;
   uint32_t value[4];
 };
+#if !defined(MK9_RENUT_SHADER_CACHE_EXTERNAL)
 extern ShaderLiteral g_shaderLiterals[];
+#endif
 
 // A vertex element as the shader's vfetch describes it: what a vertex
 // declaration bound to the shader would say.
@@ -71,16 +73,21 @@ struct ShaderVertexInput {
 constexpr uint8_t kVertexInputBoundFetch = 4;
 constexpr uint32_t kMaxBoundFetches = 16;
 
+#if !defined(MK9_RENUT_SHADER_CACHE_EXTERNAL)
 extern ShaderCacheEntry g_shaderCacheEntries[];
 extern const size_t g_shaderCacheEntryCount;
 extern ShaderVertexInput g_shaderVertexInputs[];
+#endif
 
 // Entry layout the generator wrote. A cache from an older XenosRecomp lacks
 // the symbol and fails to link rather than zero-filling the newer fields.
 // 6: the viewport epilogue (g_ScreenSpace) and the memexport rewrite. 7 (banjo-nx, package 28): shaderFlags.
 constexpr uint32_t kShaderCacheLayout = 7;
+#if !defined(MK9_RENUT_SHADER_CACHE_EXTERNAL)
 extern const uint32_t g_shaderCacheLayout;
+#endif
 
+#if !defined(MK9_RENUT_SHADER_CACHE_EXTERNAL)
 // zstd-compressed concatenations of every entry's DXIL / smol-v SPIR-V.
 // The DXIL arrays only exist in Windows builds (XenosRecomp built with DXIL).
 extern const uint8_t g_compressedDxilCache[];
@@ -90,3 +97,28 @@ extern const size_t g_dxilCacheDecompressedSize;
 extern const uint8_t g_compressedSpirvCache[];
 extern const size_t g_spirvCacheCompressedSize;
 extern const size_t g_spirvCacheDecompressedSize;
+#endif
+
+// android-port (2026-11-28): the code-free libmain.so has no cache of its own; it is in the game module the player
+// built from their disc (libmk9game.so, src/android_game). The renderer reads it through these names.
+#if defined(MK9_RENUT_SHADER_CACHE_EXTERNAL)
+struct Mk9RenutShaderCache {
+  ShaderCacheEntry *entries;
+  size_t entryCount;
+  ShaderVertexInput *vertexInputs;
+  ShaderLiteral *literals;
+  uint32_t layout;
+  const uint8_t *spirv;
+  size_t spirvCompressedSize;
+  size_t spirvDecompressedSize;
+};
+const Mk9RenutShaderCache &Mk9RenutShaderCacheGet();  // src/android_game/mk9_game_shader_cache.cpp
+#define g_shaderCacheEntries (Mk9RenutShaderCacheGet().entries)
+#define g_shaderCacheEntryCount (Mk9RenutShaderCacheGet().entryCount)
+#define g_shaderVertexInputs (Mk9RenutShaderCacheGet().vertexInputs)
+#define g_shaderLiterals (Mk9RenutShaderCacheGet().literals)
+#define g_shaderCacheLayout (Mk9RenutShaderCacheGet().layout)
+#define g_compressedSpirvCache (Mk9RenutShaderCacheGet().spirv)
+#define g_spirvCacheCompressedSize (Mk9RenutShaderCacheGet().spirvCompressedSize)
+#define g_spirvCacheDecompressedSize (Mk9RenutShaderCacheGet().spirvDecompressedSize)
+#endif

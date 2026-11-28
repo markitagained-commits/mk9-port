@@ -38,10 +38,19 @@ function(rexglue_android_configure_target target_name)
         list(APPEND _libs rexgpu-${_plugin})
     endforeach()
     string(JOIN "," _whole_csv ${_whole})
+    if(REXGLUE_ANDROID_EXPORT_RUNTIME)
+        # mk9 android-port (2026-11-28): a game module (libmk9game.so, dlopen'ed later) is linked against this library
+        # and calls the runtime by its symbols, so the runtime's archives stay exported. Only the C++ runtime is
+        # hidden: every library that links c++_static carries its own copy.
+        set(_exclude "LINKER:--exclude-libs,libc++_static.a" "LINKER:--exclude-libs,libc++abi.a"
+                     "LINKER:--exclude-libs,libunwind.a")
+    else()
+        # SDL_main and the JNI entry points SDLActivity calls must stay exported; the rest can go.
+        set(_exclude "LINKER:--exclude-libs,ALL")
+    endif()
     target_link_options(${target_name} PRIVATE
         "LINKER:--whole-archive,${_whole_csv},--no-whole-archive"
-        # SDL_main and the JNI entry points SDLActivity calls must stay exported; the rest can go.
-        "LINKER:--exclude-libs,ALL"
+        ${_exclude}
         "LINKER:--gc-sections"
         # 16 KB pages (Android 15+ devices may use them; Play requires it for new apps from 2025-11).
         "LINKER:-z,max-page-size=16384")

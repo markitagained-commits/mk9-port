@@ -22,7 +22,13 @@ rexglue="${REXGLUE:-$root/sdk/out/linux-amd64/rexglue}"
 [ -f "$root/assets/game_root/default.xex" ] || { echo "assets/game_root/default.xex missing; run tools/extract_iso.py" >&2; exit 1; }
 mkdir -p "$root/out"
 cd "$root/app"
-if ! REX_MAX_JUMP_TABLE_ENTRIES=1024 "$rexglue" codegen mk9_manifest.toml > "$root/out/codegen.log" 2>&1; then
+# The decrypted image for tools/ro_constants.py (optimised flavour), as tools/codegen.ps1 writes it. Game data: it stays
+# in out/ (git-ignored) on this machine.
+export REXGLUE_DUMP_IMAGE="${REXGLUE_DUMP_IMAGE:-$root/out/default_image.bin}"
+# Smaller generated files = less RAM per compiler job (MK9_CODEGEN_MAX_FILE_BYTES, default the generator's 1 MB).
+extra=()
+if [ -n "${MK9_CODEGEN_MAX_FILE_BYTES:-}" ]; then extra+=("--max_file_size_bytes=$MK9_CODEGEN_MAX_FILE_BYTES"); fi
+if ! REX_MAX_JUMP_TABLE_ENTRIES=1024 "$rexglue" codegen mk9_manifest.toml ${extra[@]+"${extra[@]}"} > "$root/out/codegen.log" 2>&1; then
   tail -30 "$root/out/codegen.log"; echo "codegen failed, see out/codegen.log" >&2; exit 1
 fi
 tail -3 "$root/out/codegen.log"

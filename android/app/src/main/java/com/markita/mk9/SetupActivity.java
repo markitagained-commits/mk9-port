@@ -56,6 +56,7 @@ public class SetupActivity extends Activity {
 
     private static final int PICK_ISO = 1;
     private static final int PICK_FOLDER = 2;
+    private static final int PICK_MODULE = 3;
     private static final String PREFS = "setup";
 
     private File dataDir;
@@ -70,6 +71,8 @@ public class SetupActivity extends Activity {
     private Button play;
     private Button settings;
     private Button gameFiles;
+    private Button importModule;
+    private volatile GameModule.Status module;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private volatile boolean busy;
@@ -101,10 +104,87 @@ public class SetupActivity extends Activity {
     }
 
     private void startGame() {
+        GameModule.Status m = module;
+        if (m == null || !m.ok) {
+            showHome();
+            return;
+        }
         new File(dataDir, "cache/setup_needed.txt").delete();
         // By name: MK9Activity extends SDL's SDLActivity (fetched sources), so this file compiles on its own in CI.
-        startActivity(new Intent().setClassName(this, "com.markita.mk9.MK9Activity"));
+        // The game module's path and the xex hash go to libmain.so as environment variables (MK9Activity).
+        startActivity(new Intent().setClassName(this, "com.markita.mk9.MK9Activity")
+                .putExtra(GameModule.EXTRA_MODULE, GameModule.moduleFile(getFilesDir()).getAbsolutePath())
+                .putExtra(GameModule.EXTRA_XEX_SHA256, m.xexSha256));
         finish();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The game module (libmk9game.so): this APK has no game code; the player builds it from their own disc
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** This APK's build: the ABI id a game module must carry, and the mk9-port commit (assets/mk9_build.properties). */
+    private java.util.Properties buildInfo() {
+        java.util.Properties p = new java.util.Properties();
+        try (InputStream in = getAssets().open("mk9_build.properties")) {
+            p.load(in);
+        } catch (IOException ignored) {
+        }
+        return p;
+    }
+
+    private File xexFile() { return new File(gameRoot, "default.xex"); }
+
+    private void refreshModule() {
+        play.setEnabled(false);
+        new Thread(() -> {
+            final GameModule.Status m = GameModule.check(getFilesDir(), buildInfo().getProperty("abi_id"), xexFile());
+            ui.post(() -> {
+                module = m;
+                play.setEnabled(m.ok);
+                java.util.Properties b = buildInfo();
+                setStatus(m.describe() + (m.ok ? " Settings apply when the game starts." : "")
+                        + "\n\nThis app: commit " + shortText(b.getProperty("commit", "?"))
+                        + ", ABI id " + shortText(b.getProperty("abi_id", "?"))
+                        + (m.xexSha256 != null ? "\nYour default.xex: sha256 " + shortText(m.xexSha256) : ""));
+                if (m.ok) play.requestFocus(); else importModule.requestFocus();
+            });
+        }, "mk9-module-check").start();
+    }
+
+    private static String shortText(String s) { return s.length() > 12 ? s.substring(0, 12) : s; }
+
+    private void pickModule() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, PICK_MODULE);
+    }
+
+    private void importModule(Uri uri) {
+        busy = true;
+        setStatus("Importing the game module...");
+        importModule.setEnabled(false);
+        new Thread(() -> {
+            String message;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("cannot open the file");
+                List<String> problems = GameModule.install(in, getFilesDir(), buildInfo().getProperty("abi_id"),
+                        xexFile().isFile() ? xexFile() : null);
+                message = problems.isEmpty() ? null : "Not imported: the file " + String.join(" ", problems);
+            } catch (IOException e) {
+                message = "Not imported: " + e.getMessage();
+            }
+            final String m = message;
+            ui.post(() -> {
+                busy = false;
+                importModule.setEnabled(true);
+                if (m != null) {
+                    new AlertDialog.Builder(this).setTitle("Game module").setMessage(m)
+                            .setPositiveButton(android.R.string.ok, null).show();
+                }
+                refreshModule();
+            });
+        }, "mk9-module-import").start();
     }
 
     /** Files complete: Play, the settings, or the game files again. */
@@ -115,9 +195,10 @@ public class SetupActivity extends Activity {
         pickFolder.setVisibility(View.GONE);
         resume.setVisibility(View.GONE);
         play.setVisibility(View.VISIBLE);
+        importModule.setVisibility(View.VISIBLE);
         gameFiles.setVisibility(View.VISIBLE);
         progress.setVisibility(View.GONE);
-        play.requestFocus();  // a controller's A starts the game
+        refreshModule();  // Play is enabled once a game module built from this default.xex is installed
     }
 
     private void showSetup(List<String> problems) {
@@ -125,6 +206,7 @@ public class SetupActivity extends Activity {
         pickIso.setVisibility(View.VISIBLE);
         pickFolder.setVisibility(View.VISIBLE);
         play.setVisibility(View.GONE);
+        importModule.setVisibility(View.GONE);
         gameFiles.setVisibility(View.GONE);
         progress.setVisibility(View.VISIBLE);
         StringBuilder sb = new StringBuilder();
@@ -228,6 +310,10 @@ public class SetupActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
+        if (requestCode == PICK_MODULE) {
+            importModule(uri);
+            return;
+        }
         try {
             // Kept, so an extraction stopped by Android (app swiped away, phone restarted) resumes from the same file.
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -582,9 +668,12 @@ public class SetupActivity extends Activity {
         play.setMinHeight(dp(72));
         settings = button("Graphics & performance", v -> startActivity(new Intent(this, SettingsActivity.class)));
         gameFiles = button("Game files", v -> showSetup(checkInstalled()));
+        importModule = button("Import game module (libmk9game.so)", v -> pickModule());
+        importModule.setVisibility(View.GONE);
         play.setVisibility(View.GONE);
         gameFiles.setVisibility(View.GONE);
         col.addView(play);
+        col.addView(importModule);
         pickIso = button("Pick my .iso", v -> pickIso());
         pickFolder = button("Pick an extracted folder", v -> pickFolder());
         resume = button("Resume the last extraction", v -> resumeSaved());

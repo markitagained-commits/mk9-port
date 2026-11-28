@@ -43,12 +43,33 @@ void ApplyQualityPreset();  // src/mk9_android_presets.cpp
 }
 #endif
 
+#if MK9_ANDROID_GAME_MODULE
+// android-port (2026-11-28): libmain.so is code-free; the recompiled game is libmk9game.so, built by the player from
+// their own disc and loaded here before the runtime is made (src/android_game, docs/android-game-module.md).
+#include <SDL3/SDL_messagebox.h>
+#include "android_game/mk9_game_loader.h"
+inline rex::PPCImageInfo& Mk9ImageConfig() {
+  static rex::PPCImageInfo info{};
+  return info;
+}
+#else
+inline const rex::PPCImageInfo& Mk9ImageConfig() { return PPCImageConfig; }
+#endif
+
 class Mk9App : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
 
   static std::unique_ptr<rex::ui::WindowedApp> Create(rex::ui::WindowedAppContext& ctx) {
-    return std::unique_ptr<Mk9App>(new Mk9App(ctx, "mk9", PPCImageConfig));
+#if MK9_ANDROID_GAME_MODULE
+    std::string error;
+    if (!mk9::android_game::Load(Mk9ImageConfig(), error)) {
+      // The launcher checks the module before it starts the game; this is the last line of defence.
+      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MK Komplete: game module", error.c_str(), nullptr);
+      std::_Exit(EXIT_FAILURE);
+    }
+#endif
+    return std::unique_ptr<Mk9App>(new Mk9App(ctx, "mk9", Mk9ImageConfig()));
   }
 
   // The Switch build's fixed settings (app/mk9_switch_defaults.toml, compiled in): applied before mk9.toml, which
@@ -161,6 +182,9 @@ class Mk9App : public rex::ReXApp {
 
   // Test snapshots of the game image (mk9_snapshot_s), read from the presenter's guest output.
   void OnPostSetup() override {
+#if MK9_ANDROID_GAME_MODULE
+    REXLOG_INFO("android_game: {} (app ABI id {})", mk9::android_game::Describe(), mk9::android_game::AbiId());
+#endif
     mk9::hang_watch::Start();  // Switch: thread stacks in logs/rex/rex_crash.log when no frame comes (mk9_hang_dump_s)
     // Every 10 s: how often each active enhancement was used (a log shows they really ran).
     sa2::enh::StartReport();
@@ -205,9 +229,9 @@ class Mk9App : public rex::ReXApp {
       return;
     }
     const uint8_t* image =
-        runtime()->memory()->TranslateVirtual<const uint8_t*>(PPCImageConfig.image_base);
+        runtime()->memory()->TranslateVirtual<const uint8_t*>(Mk9ImageConfig().image_base);
     if (std::FILE* f = std::fopen(path, "wb")) {
-      std::fwrite(image, 1, PPCImageConfig.image_size, f);
+      std::fwrite(image, 1, Mk9ImageConfig().image_size, f);
       std::fclose(f);
       REXLOG_INFO("guest image written to {}", path);
     }

@@ -1,0 +1,2 @@
+# Guest functions libmain.so hooks (tools/android_game_abi.py scan-main). libmk9game.so gives each a
+# slot (game-hooks). Regenerate by building libmain.so; CI compares this file with the build.

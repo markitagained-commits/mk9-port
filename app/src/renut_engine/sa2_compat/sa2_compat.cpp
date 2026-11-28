@@ -8,6 +8,11 @@
 // mk9-nx (2026-10-25): whether the generated code marks the store cards (tools/store_cards.py ran, from
 // tools/post_codegen.py, and REX_STORE_CARDS_OFF is not set): Renut proves its cached copies by them only then
 // (banjo_renut_store_cards). Its pch defines REX_CARD.
+#if MK9_ANDROID_GAME_MODULE
+// android-port (2026-11-28): the code-free libmain.so does not see the generated code; the game module says whether
+// it marks the store cards, and the loader sets this before the renderer reads it (src/android_game).
+extern "C" bool g_banjo_store_cards = false;
+#else
 #if __has_include("../../../generated/default/mk9_pch.h")
 #include "../../../generated/default/mk9_pch.h"
 #endif
@@ -15,6 +20,7 @@
 extern "C" const bool g_banjo_store_cards = true;
 #else
 extern "C" const bool g_banjo_store_cards = false;
+#endif
 #endif
 
 // The store cards' host-side counters (banjo-nx's runtime, PC diagnostics): none.

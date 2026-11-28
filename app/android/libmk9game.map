@@ -1,0 +1,7 @@
+/* android-port: libmk9game.so's exports. The entry (mk9game_get_module) and whatever vague-linkage data it shares with
+   libmain.so stay global; the ~40,000 guest functions are local and reached through the C ABI's tables. */
+{
+  local:
+    sub_*;
+    __imp__sub_*;
+};

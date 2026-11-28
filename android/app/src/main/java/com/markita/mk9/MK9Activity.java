@@ -44,6 +44,13 @@ public class MK9Activity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // libmain.so (loaded by super.onCreate) holds no game code: it dlopens the game module the launcher checked
+        // (src/android_game/mk9_game_loader.cpp). Path and xex hash reach it as environment variables.
+        Intent start = getIntent();
+        if (start != null) {
+            setEnvIfPresent("MK9_GAME_MODULE", start.getStringExtra(GameModule.EXTRA_MODULE));
+            setEnvIfPresent("MK9_GAME_XEX_SHA256", start.getStringExtra(GameModule.EXTRA_XEX_SHA256));
+        }
         super.onCreate(savedInstanceState);
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -81,6 +88,14 @@ public class MK9Activity extends SDLActivity {
         }
         if (settings.getBoolean(SettingsActivity.PREF_OVERLAY, false)) {
             startPerformanceOverlay();
+        }
+    }
+
+    private static void setEnvIfPresent(String name, String value) {
+        if (value == null) return;
+        try {
+            android.system.Os.setenv(name, value, true);
+        } catch (android.system.ErrnoException ignored) {
         }
     }
 

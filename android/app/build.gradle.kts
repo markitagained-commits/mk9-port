@@ -1,9 +1,9 @@
-// android-port (2026-11-28). Builds app/ (the game) for arm64-v8a with the NDK and packages libmain.so with SDL's
-// Java glue (sdk/thirdparty/sdl3/android-project, fetched by tools/fetch_thirdparty.py, not committed).
+// android-port (2026-11-28). Builds the code-free libmain.so (app/, MK9_ANDROID_TARGET = main) for arm64-v8a with the
+// NDK and packages it with SDL's Java glue (sdk/thirdparty/sdl3/android-project, fetched by tools/fetch_thirdparty.py).
 //
-// The game's code is generated from the player's own default.xex (tools/codegen.sh), and Renut's shader cache comes
-// from a PC build of this tree (docs/android.md): neither is in the repository, so this project only builds on a
-// machine that has made them. CI's android.yml does it when the MK9_XEX_URL secret is set.
+// The APK holds NO code generated from default.xex and no data from the disc: the game is libmk9game.so, which the
+// player builds on their own PC from their own disc and imports in the launcher (docs/android-game-module.md). So
+// this project builds anywhere (public CI included) without game files.
 
 plugins {
     id("com.android.application")
@@ -18,6 +18,26 @@ val copyGameFileList by tasks.registering(Copy::class) {
     into(gameFileListDir)
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(copyGameFileList) }
+
+// The ABI id libmk9game.so must carry (tools/android_game_abi.py abi-id) and the commit, for the launcher's checks.
+fun runText(vararg cmd: String): String = try {
+    val p = ProcessBuilder(*cmd).directory(repoRoot).redirectErrorStream(true).start()
+    val out = p.inputStream.bufferedReader().readText().trim()
+    if (p.waitFor() == 0) out else ""
+} catch (e: Exception) { "" }
+val gameAbiId = runText("python3", "tools/android_game_abi.py", "abi-id")
+val portCommit = System.getenv("GITHUB_SHA") ?: runText("git", "rev-parse", "HEAD")
+val writeBuildInfo by tasks.registering {
+    val out = File(gameFileListDir, "mk9_build.properties")
+    inputs.property("abi", gameAbiId)
+    inputs.property("commit", portCommit)
+    outputs.file(out)
+    doLast {
+        out.parentFile.mkdirs()
+        out.writeText("abi_id=$gameAbiId\ncommit=$portCommit\n")
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(writeBuildInfo) }
 
 android {
     namespace = "com.markita.mk9"
@@ -41,8 +61,13 @@ android {
                     "-DREXGLUE_ENABLE_TRACY=OFF",
                     "-DREXGLUE_USE_VULKAN=ON",
                     "-DSA2_GLSLANG_VALIDATOR=${File(repoRoot, "out/glslang/StandAlone/glslangValidator")}",
-                    "-DMK9_ANDROID_RENUT_SHADER_CACHE_CPP=${File(repoRoot, "out/pc/renut_gpu/shader_cache.cpp")}"
+                    // libmain.so without game code (app/cmake/mk9_rexglue_nogame.cmake).
+                    "-DMK9_ANDROID_TARGET=main"
                 )
+                // CI: MK9_CCACHE=1 compiles through ccache.
+                if (System.getenv("MK9_CCACHE") == "1") {
+                    arguments += listOf("-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache")
+                }
                 targets += listOf("mk9")
             }
         }

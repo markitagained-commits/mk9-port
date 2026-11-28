@@ -1,0 +1,8 @@
+/* android-port: libmain.so's exports. Everything stays exported (the game module, libmk9game.so, calls the runtime
+   by its symbols) except the guest functions: libmain.so's hooks and trampolines are reached through the C ABI's
+   tables (src/android_game/mk9_game_abi.h), never by symbol. */
+{
+  local:
+    sub_*;
+    __imp__sub_*;
+};

@@ -96,6 +96,10 @@ if(ANDROID)
     set(MK9_ANDROID_RENUT_SHADER_CACHE_CPP "${CMAKE_SOURCE_DIR}/../out/pc/renut_gpu/shader_cache.cpp" CACHE FILEPATH
         "Renut's Vulkan shader cache from a PC (Linux) build of this tree (out/pc/renut_gpu/shader_cache.cpp)")
     function(banjo_renut_shader_cache_override TARGET)
+        if(MK9_ANDROID_GAME_MODULE)
+            # The code-free libmain.so: the cache is in the game module (src/android_game/mk9_game_shader_cache.cpp).
+            return()
+        endif()
         if(NOT EXISTS "${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}")
             message(FATAL_ERROR "No ${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}: build the PC (Linux) tree first "
                                 "(its target renut_shader_cache_gen), or set MK9_ANDROID_RENUT_SHADER_CACHE_CPP")
@@ -155,6 +159,10 @@ if(COMMAND rexglue_apply_target_settings)
 endif()
 renut_gpu_setup(mk9_renut_gpu)
 target_compile_definitions(mk9_renut_gpu PRIVATE SA2_RENUT_RENDERER=1)
+if(MK9_ANDROID_GAME_MODULE)
+    # android-port: libmain.so without generated code; shader cache and store-card flag come from the game module.
+    target_compile_definitions(mk9_renut_gpu PRIVATE MK9_ANDROID_GAME_MODULE=1 MK9_RENUT_SHADER_CACHE_EXTERNAL=1)
+endif()
 if(REXGLUE_PLATFORM_SWITCH AND REXGLUE_SWITCH_NO_NVK)
     # sa2-nx (2026-10-20): no Vulkan driver in this build: Renut on deko3d whatever sa2_renderer / renut_gpu_backend
     # say (per source, so nothing else recompiles).

@@ -19,10 +19,29 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # The SDK is built from source in this repository unless another tree is given.
 set(REXSDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../sdk" CACHE PATH "Path to the ReXGlue SDK source tree")
 
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/rexglue.cmake")
-    message(FATAL_ERROR "app/generated/rexglue.cmake is missing: run tools/codegen.sh first")
+# android-port (2026-11-28): on Android the game is split in two (docs/android-game-module.md):
+#   main  libmain.so: the runtime, renderer, touch pad and the app's own code, with NO code generated from default.xex
+#         and no data from the disc. Built by the public CI into a distributable APK; needs no game files.
+#   game  libmk9game.so: the generated code (+ Renut's shader cache translated from the disc) behind a small C ABI,
+#         built only by the player from their own files (their private GitHub repository or their PC).
+#   mono  the old single libmain.so with the game linked in (development only; never distribute it).
+set(MK9_ANDROID_TARGET "main" CACHE STRING "Android: main (code-free libmain.so), game (libmk9game.so) or mono")
+set_property(CACHE MK9_ANDROID_TARGET PROPERTY STRINGS main game mono)
+if(ANDROID AND MK9_ANDROID_TARGET STREQUAL "game")
+    include(cmake/mk9_android_game_module.cmake)
+    return()
 endif()
-include(generated/rexglue.cmake)
+if(ANDROID AND MK9_ANDROID_TARGET STREQUAL "main")
+    # Whatever is in app/generated, it is not used: libmain.so must stay free of game code.
+    include(cmake/mk9_rexglue_nogame.cmake)
+    set(MK9_ANDROID_GAME_MODULE ON)
+else()
+    set(MK9_ANDROID_GAME_MODULE OFF)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/rexglue.cmake")
+        message(FATAL_ERROR "app/generated/rexglue.cmake is missing: run tools/codegen.sh first")
+    endif()
+    include(generated/rexglue.cmake)
+endif()
 
 # The build re-runs the generator by itself whenever an input in codegen.d changes (manifest, toml, xex, the generator
 # binary). That rewrites app/generated and would silently drop the codegen flavour's post-codegen steps (no-volatile
@@ -98,6 +117,10 @@ endif()
 if(ANDROID)
     # android-port: low / medium / high quality presets picked from the phone (mk9_quality_preset).
     list(APPEND MK9_SOURCES src/mk9_android_presets.cpp src/mk9_android_jni.cpp)
+endif()
+if(MK9_ANDROID_GAME_MODULE)
+    # The game module's loader and Renut's shader cache read from it (src/android_game).
+    list(APPEND MK9_SOURCES src/android_game/mk9_game_loader.cpp src/android_game/mk9_game_shader_cache.cpp)
 endif()
 
 # Diagnostic builds only (temporary hooks generated under out/diag): extra sources, empty by default.
@@ -292,9 +315,11 @@ if(ANDROID)
     target_include_directories(mk9 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/builtin_config")
     target_compile_definitions(mk9 PRIVATE MK9_BUILTIN_CONFIG=1 XXH_FORCE_MEMORY_ACCESS=0)
 
-    # mk9_register.cpp: one generated function of ~40,000 SetFunction calls run once (as on the Switch).
-    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" APPEND PROPERTY
-                 COMPILE_OPTIONS -O0)
+    if(NOT MK9_ANDROID_GAME_MODULE)
+        # mk9_register.cpp: one generated function of ~40,000 SetFunction calls run once (as on the Switch).
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" APPEND PROPERTY
+                     COMPILE_OPTIONS -O0)
+    endif()
     # Code size is RAM on a 4 GB phone (the .so is mapped whole): ThinLTO over the game code and the app, and the
     # generated code at -Os unless MK9_ANDROID_GAME_O2 (speed over ~25 % more code; measure on the device).
     option(MK9_ANDROID_LTO "ThinLTO of the game code and the app (Android)" ON)
@@ -311,6 +336,9 @@ if(ANDROID)
         target_link_options(mk9 PRIVATE -flto=thin "LINKER:--thinlto-jobs=4")
     endif()
     target_compile_options(mk9 PRIVATE -ffunction-sections -fdata-sections)
+endif()
+if(MK9_ANDROID_GAME_MODULE)
+    include(cmake/mk9_android_main.cmake)
 endif()
 
 # mk9-nx (2026-10-20): Renut's Direct3D-level renderer (reNut by masterspike52, through banjo-nx and sa2-nx 1.0.3;
