@@ -82,8 +82,19 @@ See [docs/building.md](docs/building.md): the PC build, and the Switch build in 
 `app/icon.jpg` is the project's own icon. To use your own on your Switch build, put a 256x256 JPEG at
 `app/icon_local.jpg` (git-ignored) and rebuild.
 
-## License
+## License and disclaimer
 
-GPL-3.0, see [LICENSE](LICENSE). Third-party components: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Mortal
-Kombat is a trademark of Warner Bros. Entertainment; this project is not affiliated with or endorsed by Warner Bros.
-or NetherRealm Studios.
+This project's own code is licensed under GPL-3.0, see [LICENSE](LICENSE). Third-party components keep their own
+licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+- **Not affiliated.** This is an unofficial fan project. It is not affiliated with, endorsed by, sponsored by, or
+  connected to Warner Bros. Entertainment, Warner Bros. Games, NetherRealm Studios, Microsoft, or any of their parent
+  companies, subsidiaries, or partners.
+- **No game content included.** This repository and its releases contain no game code, assets, executables, ISOs,
+  shader data, or anything extracted or generated from them, and link to none. You must supply your own legally
+  obtained copy of the game, and anything built from it is for your personal use only and must not be shared.
+- **Trademarks.** All game names, characters, and trademarks belong to their respective owners and are used only to
+  describe compatibility.
+- **No warranty.** Provided "as is", without warranty of any kind (see LICENSE).
+
+Rights holders with a concern can open a discussion or contact the repository owner, and it will be addressed promptly.
