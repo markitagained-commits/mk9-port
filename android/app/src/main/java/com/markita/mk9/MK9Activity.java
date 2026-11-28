@@ -44,6 +44,9 @@ public class MK9Activity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Before SDL loads libmain.so: a failure from here on is reported on the next start (CrashReport.java).
+        CrashReport.gameStarting(this);
+        overlayHandler.postDelayed(keepLogcat, 10000);
         super.onCreate(savedInstanceState);
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -81,6 +84,28 @@ public class MK9Activity extends SDLActivity {
         }
         if (settings.getBoolean(SettingsActivity.PREF_OVERLAY, false)) {
             startPerformanceOverlay();
+        }
+    }
+
+    private final Runnable keepLogcat = new Runnable() {
+        @Override public void run() {
+            CrashReport.keepLogcat(MK9Activity.this);
+            overlayHandler.postDelayed(this, 10000);
+        }
+    };
+
+    @Override
+    protected void onDestroy() {
+        overlayHandler.removeCallbacks(keepLogcat);
+        boolean finishing = isFinishing();
+        if (finishing) {
+            CrashReport.gameEnded(this);
+        }
+        super.onDestroy();
+        if (finishing) {
+            // This process exists only for the game: end it, so the next Play starts SDL and the game fresh (SDL's
+            // activity refuses a second SDL_main in the same process and calls System.exit in onCreate).
+            android.os.Process.killProcess(android.os.Process.myPid());
         }
     }
 

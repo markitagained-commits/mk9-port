@@ -52,8 +52,11 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
 
+        <!-- The game runs in a process of its own, so a crash there leaves this app's first screen alive to show
+             what happened (CrashReport.java). -->
         <activity
             android:name=".MK9Activity"
+            android:process=":game"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:launchMode="singleInstance"
@@ -62,5 +65,17 @@
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:alwaysRetainTaskState="true">
         </activity>
+        <activity
+            android:name=".CrashReportActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <!-- The crash report file for Share (read grant per share only). -->
+        <provider
+            android:name=".LogProvider"
+            android:authorities="com.markita.mk9.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

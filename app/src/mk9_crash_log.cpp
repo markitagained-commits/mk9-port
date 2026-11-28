@@ -48,8 +48,8 @@ const PVOID g_handler = AddVectoredExceptionHandler(1, LogFatalException);
 
 // Linux: logs fatal host signals that the SDK does not report (illegal instruction from a __builtin_trap in the
 // generated code, divide by zero, ...) with the executable offset, so the crash can be symbolized afterwards:
-// llvm-symbolizer --obj=mk9 0x<offset> (or addr2line -e mk9 -f -C 0x<offset>). SIGSEGV/SIGBUS are left alone: the
-// SDK handles those itself (guest memory, MMIO) and reports the unhandled ones. The Linux counterpart of sa2-nx's
+// llvm-symbolizer --obj=mk9 0x<offset> (or addr2line -e mk9 -f -C 0x<offset>). SIGSEGV/SIGBUS
+// (android-port): the SDK handles guest memory and MMIO faults itself and hands the rest back to the handler below. The Linux counterpart of sa2-nx's
 // Windows vectored handler (app/src/sa2_crash_log.cpp there).
 
 #if defined(__linux__)
@@ -62,6 +62,7 @@ const PVOID g_handler = AddVectoredExceptionHandler(1, LogFatalException);
 #include <exception>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unwind.h>
 
 #include <cstdint>
 #include <cstring>
@@ -89,6 +90,139 @@ void WriteCrashTxt(int sig, uintptr_t pc, const char* module, uintptr_t offset, 
   if (n > 0)
     (void)!write(fd, line, size_t(n < int(sizeof(line)) ? n : int(sizeof(line)) - 1));
   close(fd);
+}
+
+
+// ---- android-port (2026-11-28): async-signal-safe text for logs/crash.txt (write(2) only, no allocation) ----
+struct Out {
+  char buf[4096];
+  size_t n = 0;
+  int fd;
+  explicit Out(int f) : fd(f) {}
+  void flush() {
+    if (n && fd >= 0)
+      (void)!write(fd, buf, n);
+    n = 0;
+  }
+  Out& s(const char* t) {
+    while (t && *t) {
+      if (n == sizeof(buf))
+        flush();
+      buf[n++] = *t++;
+    }
+    return *this;
+  }
+  Out& hex(uint64_t v) {
+    char t[19] = "0x";
+    for (int i = 0; i < 16; i++)
+      t[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+    t[18] = 0;
+    return s(t);
+  }
+  Out& dec(int64_t v) {
+    char t[24];
+    int i = 23;
+    t[i] = 0;
+    bool neg = v < 0;
+    uint64_t u = neg ? uint64_t(-v) : uint64_t(v);
+    do {
+      t[--i] = char('0' + u % 10);
+      u /= 10;
+    } while (u && i > 1);
+    if (neg)
+      t[--i] = '-';
+    return s(t + i);
+  }
+};
+
+// "  #NN 0x<pc> <module>+0x<offset> (<symbol>)"
+void Frame(Out& o, int index, uintptr_t pc) {
+  o.s("  #").dec(index).s(" ").hex(pc);
+  Dl_info dl{};
+  if (pc && dladdr(reinterpret_cast<void*>(pc), &dl) && dl.dli_fname) {
+    const char* slash = std::strrchr(dl.dli_fname, '/');
+    o.s(" ").s(slash ? slash + 1 : dl.dli_fname).s("+").hex(pc - reinterpret_cast<uintptr_t>(dl.dli_fbase));
+    if (dl.dli_sname)
+      o.s(" (").s(dl.dli_sname).s(")");
+  }
+  o.s("\n");
+}
+
+struct UnwindState {
+  Out* out;
+  int count;
+};
+
+_Unwind_Reason_Code UnwindFrame(_Unwind_Context* ctx, void* arg) {
+  auto* st = static_cast<UnwindState*>(arg);
+  const uintptr_t pc = _Unwind_GetIP(ctx);
+  if (!pc || st->count >= 48)
+    return _URC_END_OF_STACK;
+  Frame(*st->out, st->count++, pc);
+  return _URC_NO_REASON;
+}
+
+// Signal, fault address, registers, the unwinder's backtrace and a frame-pointer walk from the faulting frame
+// (offsets in libmain.so: llvm-symbolizer --obj=libmain.so 0x<offset>, the unstripped one from out/android).
+void WriteCrashReport(int sig, siginfo_t* info, void* context) {
+  mkdir("logs", 0775);
+  const int fd = open("logs/crash.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0)
+    return;
+  Out o(fd);
+  o.s("==== fatal signal ").dec(sig).s(" (").s(sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS"
+      : sig == SIGILL ? "SIGILL" : sig == SIGABRT ? "SIGABRT" : sig == SIGFPE ? "SIGFPE" : sig == SIGTRAP ? "SIGTRAP" : "?")
+      .s("), code ").dec(info ? info->si_code : 0).s(", fault address ").hex(info ? uintptr_t(info->si_addr) : 0)
+      .s(", pid ").dec(getpid()).s(", thread ").dec(gettid()).s("\n");
+#if defined(__aarch64__)
+  if (context) {
+    const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
+    o.s("pc ").hex(mc.pc).s(" lr ").hex(mc.regs[30]).s(" sp ").hex(mc.sp).s(" fp ").hex(mc.regs[29]).s("\n");
+    for (int i = 0; i < 29; i++) {
+      o.s(i < 10 ? "x0" : "x").dec(i).s(" ").hex(mc.regs[i]).s((i % 4 == 3) ? "\n" : "  ");
+    }
+    o.s("\nfaulting frame:\n");
+    Frame(o, 0, mc.pc);
+    Frame(o, 1, mc.regs[30]);
+    // Frame records [fp] = previous fp, [fp+8] = return address; only inside the stack above sp.
+    o.s("frame pointer walk:\n");
+    uintptr_t fp = mc.regs[29];
+    const uintptr_t lo = mc.sp, hi = mc.sp + (8u << 20);
+    for (int i = 0; i < 48 && fp >= lo && fp < hi && (fp & 7) == 0; i++) {
+      const uintptr_t* rec = reinterpret_cast<const uintptr_t*>(fp);
+      const uintptr_t next = rec[0], ret = rec[1];
+      if (!ret)
+        break;
+      Frame(o, i, ret);
+      if (next <= fp)
+        break;
+      fp = next;
+    }
+  }
+#endif
+  o.s("unwinder backtrace:\n");
+  UnwindState st{&o, 0};
+  _Unwind_Backtrace(UnwindFrame, &st);
+  o.s("====\n");
+  o.flush();
+  fsync(fd);
+  close(fd);
+}
+
+// SIGSEGV / SIGBUS reach this only when the SDK's handler did not handle them (it puts this one back and returns,
+// exception_handler_posix.cpp), or before it is installed: write the report, then hand over to the previous handler
+// (debuggerd: tombstone) by re-running the instruction with it installed.
+struct sigaction g_previous_fault[32];
+
+void OnFatalFault(int sig, siginfo_t* info, void* context) {
+  static volatile sig_atomic_t busy = 0;
+  if (!busy) {
+    busy = 1;
+    WriteCrashReport(sig, info, context);
+  }
+  sigaction(sig, &g_previous_fault[sig], nullptr);
+  if (info && info->si_code <= 0)
+    raise(sig);  // sent by kill/tgkill/raise: nothing to re-run
 }
 
 // An uncaught C++ exception (std::terminate) is logged too, then aborts (which the SIGABRT handler also records).
@@ -130,6 +264,7 @@ void LogFatalSignal(int sig, siginfo_t* info, void* context) {
     base = reinterpret_cast<uintptr_t>(dl.dli_fbase);
   }
   WriteCrashTxt(sig, pc, name, pc - base, reinterpret_cast<uintptr_t>(info->si_addr));
+  WriteCrashReport(sig, info, context);
   REXLOG_CRITICAL("[crash] host signal {} ({}) at {:016X} ({}+0x{:X}), fault address {:016X}, thread {}", sig,
                   strsignal(sig), pc, name, pc - base, reinterpret_cast<uintptr_t>(info->si_addr), gettid());
   rex::FlushLogging();
@@ -146,6 +281,15 @@ bool Install() {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(sig, &sa, &g_previous[sig]);
+  }
+  // android-port: SIGSEGV / SIGBUS too, installed before the SDK's handler, which runs first (guest memory) and
+  // falls back to this one for a real crash.
+  for (int sig : {SIGSEGV, SIGBUS}) {
+    struct sigaction sa {};
+    sa.sa_sigaction = OnFatalFault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, &g_previous_fault[sig]);
   }
   return true;
 }

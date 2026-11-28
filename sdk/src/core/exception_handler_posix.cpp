@@ -417,6 +417,21 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
       return;
     }
   }
+
+  // android-port (2026-11-28): nobody handled it (a real host crash, not a guest memory access). Returning would run
+  // the faulting instruction again into this same handler forever (a hang instead of a crash, and no tombstone). Put
+  // back the handler that was there before ours (the app's crash log, then debuggerd / the default action) and
+  // return: the instruction faults again into it. sigaction is async-signal-safe.
+  if (signal_number == SIGSEGV) {
+    sigaction(SIGSEGV, &original_sigsegv_handler_, nullptr);
+  } else if (signal_number == SIGILL) {
+    sigaction(SIGILL, &original_sigill_handler_, nullptr);
+  }
+#if REX_PLATFORM_MAC
+  else if (signal_number == SIGBUS) {
+    sigaction(SIGBUS, &original_sigbus_handler_, nullptr);
+  }
+#endif
 }
 
 void ExceptionHandler::Install(Handler fn, void* data) {

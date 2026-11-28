@@ -70,6 +70,7 @@ public class SetupActivity extends Activity {
     private Button play;
     private Button settings;
     private Button gameFiles;
+    private Button crashReport;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private volatile boolean busy;
@@ -104,7 +105,21 @@ public class SetupActivity extends Activity {
         new File(dataDir, "cache/setup_needed.txt").delete();
         // By name: MK9Activity extends SDL's SDLActivity (fetched sources), so this file compiles on its own in CI.
         startActivity(new Intent().setClassName(this, "com.markita.mk9.MK9Activity"));
-        finish();
+        // Not finished: the game runs in its own process (":game"), and if it dies this screen comes back and shows
+        // the crash report (onResume).
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (crashReport != null) {
+            crashReport.setVisibility(CrashReport.reportFile(this).isFile() ? View.VISIBLE : View.GONE);
+        }
+        new Thread(() -> {
+            if (CrashReport.lastRunCrashed(this)) {
+                ui.post(() -> startActivity(new Intent(this, CrashReportActivity.class)));
+            }
+        }, "mk9-crash-check").start();
     }
 
     /** Files complete: Play, the settings, or the game files again. */
@@ -597,6 +612,10 @@ public class SetupActivity extends Activity {
         col.addView(cancel);
         col.addView(settings);
         col.addView(gameFiles);
+        crashReport = button("Last crash report", v -> startActivity(new Intent(this, CrashReportActivity.class)
+                .putExtra(CrashReportActivity.EXTRA_VIEW_ONLY, true)));
+        crashReport.setVisibility(View.GONE);
+        col.addView(crashReport);
 
         TextView note = new TextView(this);
         note.setText("Files go to Android/data/com.markita.mk9/files/game_root. No storage permission is used: you "
