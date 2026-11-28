@@ -1,0 +1,50 @@
+# xex-extractor (2026-11-28): the tiny standalone "MK9 XEX Extractor" APK (android/xex-extractor/), debug-signed.
+# Contains no game data. Uploaded as an artifact and published to the release tagged xex-extractor.
+name: XEX Extractor APK
+
+on:
+  push:
+    branches: [xex-extractor]
+    paths: ['android/xex-extractor/**', '.github/workflows/xex-extractor.yml', 'tools/make_test_iso.py']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xex-extractor
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: XDVDFS parser unit test (host JVM, synthetic ISOs)
+        run: bash android/xex-extractor/test/run_tests.sh
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build debug APK
+        working-directory: android/xex-extractor
+        run: |
+          gradle --no-daemon assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/mk9-xex-extractor.apk"
+          ls -la "$GITHUB_WORKSPACE/mk9-xex-extractor.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mk9-xex-extractor-apk
+          path: mk9-xex-extractor.apk
+      - name: Publish to release xex-extractor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="MK9 XEX Extractor, debug-signed, built from ${GITHUB_SHA} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Contains no game data. Install, tap Pick ISO, choose your Xbox 360 .iso; default.xex is saved to Downloads."
+          gh release delete xex-extractor --cleanup-tag -y || true
+          gh release create xex-extractor mk9-xex-extractor.apk --target "$GITHUB_SHA" \
+            --title "MK9 XEX Extractor (debug APK)" --notes "$notes" --prerelease
