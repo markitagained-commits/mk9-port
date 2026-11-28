@@ -15,6 +15,11 @@
 #include <thread>
 
 #include <plume_render_interface.h>
+#if defined(__ANDROID__)
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
+#endif
 
 #include <rex/cvar.h>
 
@@ -69,21 +74,112 @@ REXCVAR_DEFINE_INT32(mk9_fps_cap, 0, "MK9/Renderer",
                      "Android quality preset sets it (low: 30)")
     .range(0, 240);
 
+// android-port (2026-11-28): FIFO or MAILBOX with vsync on (Vulkan back end). mailbox: the newest finished frame is
+// shown at the next refresh and nothing queues behind it (less latency than FIFO, where up to two frames wait); FIFO
+// when the surface does not offer it. Frames in flight stay at kFramesInFlight (2).
+REXCVAR_DEFINE_STRING(renut_present_mode, "mailbox", "Nuts&Bolts/Graphics",
+                      "With renut_vsync on: fifo (each frame queued for its refresh) or mailbox (the newest frame "
+                      "replaces a waiting one: lower latency; FIFO where the display does not offer it)")
+    .allowed({"fifo", "mailbox"});
+
+#if defined(__ANDROID__)
+namespace plume {
+extern std::atomic<bool> VulkanSwapChainPreferMailbox;  // plume_vulkan.cpp (the Vulkan back end: Android's)
+}
+#endif
+
 namespace renut::gpu {
 
 namespace {
 
-// renut_vsync onto the swapchain (both backends start with it on). Vulkan
-// makes the change by recreating the swapchain, which needsResize asks for.
+// renut_vsync and renut_present_mode onto the swapchain. Vulkan makes the change by recreating the swapchain, which
+// needsResize asks for. Applied to every new swapchain (lifecycle: Android makes a new one on each resume).
 void ApplyVsync(VideoState &s) {
   static bool applied = true;
+  static bool applied_mailbox = false;
+  static plume::RenderSwapChain *applied_to = nullptr;
   const bool vsync = REXCVAR_GET(renut_vsync);
-  if (vsync == applied)
+  const bool mailbox = REXCVAR_GET(renut_present_mode) == "mailbox";
+  if (vsync == applied && mailbox == applied_mailbox && applied_to == s.swap_chain.get())
     return;
+#if defined(__ANDROID__)
+  plume::VulkanSwapChainPreferMailbox.store(mailbox, std::memory_order_relaxed);
+#endif
   s.swap_chain->setVsyncEnabled(vsync);
+  if (vsync != applied || mailbox != applied_mailbox)
+    RGPU_INFO("Vsync {}, present mode {}", vsync ? "on" : "off", vsync ? (mailbox ? "mailbox (if offered)" : "fifo")
+                                                                       : "immediate");
   applied = vsync;
-  RGPU_INFO("Vsync {}", vsync ? "on" : "off");
+  applied_mailbox = mailbox;
+  applied_to = s.swap_chain.get();
 }
+
+#if defined(__ANDROID__)
+// android-port (2026-11-28): the app's lifecycle. Android destroys the ANativeWindow when the app goes to the
+// background and gives a new one on return. The swapchain (and its VkSurface) belong to the old one, so: in the
+// background (SDL's WILL_ENTER_BACKGROUND .. DID_ENTER_FOREGROUND) no present at all and the swapchain is dropped at
+// the next present; back in the foreground, a window pointer that differs from the swapchain's (or a swapchain that
+// was dropped) makes a new swapchain on the current window. The event watch only sets a flag: it may run on SDL's or
+// Android's thread, and must not take the renderer's lock.
+std::atomic<bool> g_android_background{false};
+
+bool SDLCALL AndroidLifecycleWatch(void *, SDL_Event *event) {
+  switch (event->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+      g_android_background.store(true, std::memory_order_release);
+      break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+      g_android_background.store(false, std::memory_order_release);
+      break;
+    default:
+      break;
+  }
+  return true;
+}
+
+// The current ANativeWindow, quietly (nullptr while there is none).
+plume::RenderWindow CurrentAndroidWindow() {
+  int count = 0;
+  SDL_Window **windows = SDL_GetWindows(&count);
+  SDL_Window *w = (windows && count > 0) ? windows[0] : nullptr;
+  SDL_free(windows);
+  if (!w)
+    return nullptr;
+  return static_cast<ANativeWindow *>(
+      SDL_GetPointerProperty(SDL_GetWindowProperties(w), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+}
+
+void DropSwapChainLocked(VideoState &s, const char *why) {
+  if (s.list_open)
+    detail::SubmitAndAdvance(s, nullptr, nullptr);
+  detail::WaitAllSubmitted(s);
+  s.swap_framebuffers.clear();
+  s.swap_chain.reset();  // the VkSwapchainKHR and the VkSurfaceKHR of the old window
+  RGPU_INFO("Swapchain dropped ({})", why);
+}
+
+// True when there is a swapchain on the current window to present to.
+bool AndroidSurfaceLocked(VideoState &s) {
+  static bool watching = [] {
+    SDL_AddEventWatch(AndroidLifecycleWatch, nullptr);
+    return true;
+  }();
+  (void)watching;
+  const bool background = g_android_background.load(std::memory_order_acquire);
+  const plume::RenderWindow current = background ? nullptr : CurrentAndroidWindow();
+  if (s.swap_chain && (!current || current != s.swap_window))
+    DropSwapChainLocked(s, current ? "new window" : "app in the background");
+  if (!s.swap_chain && current) {
+    s.swap_window = current;
+    if (detail::CreateSwapChainLocked(s) && s.swap_chain)
+      RGPU_INFO("Swapchain: made for the app's window ({}x{})", s.swap_chain->getWidth(), s.swap_chain->getHeight());
+    else
+      s.swap_chain.reset();
+  }
+  return s.swap_chain != nullptr;
+}
+#endif
 
 void RebuildSwapChain(VideoState &s) {
   // Submit rather than abandon an open list: plume tracks layouts on record.
@@ -426,6 +522,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   PresentImage diag_image;
   if (image && DiagTextureImageLocked(diag_image))
     image = &diag_image;
+#if defined(__ANDROID__)
+  AndroidSurfaceLocked(s);
+#endif
   if (!s.swap_chain) {
     // mk9-nx (from usf4-nx): no swapchain while the Thorhax intro holds the output (Video::CreateHostDevice); made at
     // the first present after it. Until then the frame ring moves without a present, as when minimized.

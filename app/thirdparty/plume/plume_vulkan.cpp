@@ -44,6 +44,10 @@ extern "C" {
 // - Fix resource pools.
 
 namespace plume {
+    // android-port (2026-11-28): with vsync on, MAILBOX instead of FIFO where the surface offers it (lower latency: the
+    // newest finished frame is shown at the next refresh, nothing queues). Read at setVsyncEnabled; the app sets it.
+    std::atomic<bool> VulkanSwapChainPreferMailbox{false};
+
     // Persistent pipeline cache (ConfigureVulkanPipelineCache).
 
     static std::string PipelineCachePath;
@@ -2909,6 +2913,10 @@ namespace plume {
         // needsResize() will return as true as long as the created and required present mode do not match.
         if (immediatePresentModeSupported && !vsyncEnabled) {
             requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+        else if (vsyncEnabled && mailboxPresentModeSupported &&
+                 VulkanSwapChainPreferMailbox.load(std::memory_order_relaxed)) {
+            requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         }
         // FIFO is guaranteed to be supported.
         else {
