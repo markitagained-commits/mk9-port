@@ -1,6 +1,10 @@
 <p align="center"><img src="app/icon.jpg" width="128" alt="mk9-nx icon"></p>
 
-# mk9-nx
+# mk9-nx — Android port (this fork, branch `android-port`)
+
+> **This fork targets Android phones (arm64, Vulkan) only.** The Switch and PC code below is upstream's and is kept so
+> upstream fixes keep merging cleanly; it is not built or maintained here. Android build, setup and settings:
+> [docs/android.md](docs/android.md).
 
 A static recompilation of **Mortal Kombat Komplete Edition** (Xbox 360, title 575207FD) for PC and Nintendo Switch,
 made with the ReXGlue SDK. It is built on [usf4-nx](https://github.com/Thorhax/usf4-nx) (Ultra Street Fighter IV),
