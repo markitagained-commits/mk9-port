@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive-icon foreground, 108dp canvas; artwork stays inside the 66dp safe zone (21..87). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- disc -->
+    <path android:fillColor="#140406"
+        android:strokeColor="#E8B23A" android:strokeWidth="2.5"
+        android:pathData="M33,47 a21,21 0 1,0 42,0 a21,21 0 1,0 -42,0 Z" />
+    <path android:strokeColor="#6B4A12" android:strokeWidth="1.2"
+        android:pathData="M41,47 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0 Z" />
+    <!-- bold X -->
+    <path android:strokeColor="#F5C542" android:strokeWidth="7.5" android:strokeLineCap="round"
+        android:pathData="M42,35 L66,59 M66,35 L42,59" />
+    <!-- disc hole -->
+    <path android:fillColor="#140406" android:strokeColor="#E8B23A" android:strokeWidth="1.5"
+        android:pathData="M50.5,47 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0 Z" />
+    <!-- down arrow -->
+    <path android:fillColor="#F5C542"
+        android:pathData="M50,69 L58,69 L58,75 L64,75 L54,86 L44,75 L50,75 Z" />
+</vector>
