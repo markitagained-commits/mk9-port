@@ -64,6 +64,15 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <rex/main_android.h>
 #include <rex/string.h>
+
+// android-port: bionic has no robust mutexes (no PTHREAD_MUTEX_ROBUST, pthread_mutexattr_setrobust or
+// pthread_mutex_consistent). The robust attribute is then reported unsupported, so the plain mutex stays and
+// EOWNERDEAD never comes back from a lock: the recovery branches below simply never run.
+#define PTHREAD_MUTEX_ROBUST 1
+static inline int rex_android_mutexattr_setrobust(pthread_mutexattr_t*, int) { return ENOTSUP; }
+static inline int rex_android_mutex_consistent(pthread_mutex_t*) { return 0; }
+#define pthread_mutexattr_setrobust rex_android_mutexattr_setrobust
+#define pthread_mutex_consistent rex_android_mutex_consistent
 #endif
 
 #if REX_PLATFORM_LINUX
