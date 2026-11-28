@@ -24,10 +24,9 @@
 #include <rex/platform.h>
 #include <rex/ui/windowed_app_context.h>
 
-#if REX_PLATFORM_ANDROID
-// Multiple apps in a single library instead of separate executables.
-#define XE_UI_WINDOWED_APPS_IN_LIBRARY 1
-#endif
+// android-port: Xenia built several apps into one Android library (XE_UI_WINDOWED_APPS_IN_LIBRARY). A ReXGlue
+// title is one app per library (libmain.so), entered through SDL_main like the desktop main(), so the
+// single-app GetWindowedAppCreator() path is used on Android too.
 
 namespace rex {
 namespace ui {

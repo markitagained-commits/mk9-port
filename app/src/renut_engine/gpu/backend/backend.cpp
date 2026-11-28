@@ -394,6 +394,16 @@ REXCVAR_DEFINE_INT32(mk9_deko3d_memory_budget_mb, 512, "MK9/Renderer",
     .range(0, 4096);
 #endif
 
+// android-port (2026-11-28): phones share one memory between CPU and GPU, and VK_EXT_memory_budget (when the driver
+// has it at all) reports most of the device's RAM as the budget, so, as on deko3d, the texture policy would never
+// release anything and a 4 GB phone runs out. A fixed budget the policy works to; the quality preset sets it
+// (src/mk9_android_presets.cpp: low 256, medium 384, high 512). 0: the driver's own figure (the PC default).
+REXCVAR_DEFINE_INT32(mk9_gpu_memory_budget_mb, 0, "MK9/Renderer",
+                     "Vulkan: the GPU memory budget the texture policy works to (banjo_renut_textures_reserve_mb below "
+                     "it, the cold textures go). 0: the driver's (VK_EXT_memory_budget). Lower = less RAM, more texture "
+                     "re-uploads (hitches at stage and fighter changes)")
+    .range(0, 16384);
+
 GpuMemoryUsage QueryGpuMemory(plume::RenderDevice *device) {
   GpuMemoryUsage usage;
   if (!device)
@@ -441,6 +451,14 @@ GpuMemoryUsage QueryGpuMemory(plume::RenderDevice *device) {
     const bool local = properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     (local ? usage.local_used : usage.shared_used) += budgets[i].usage;
     (local ? usage.local_budget : usage.shared_budget) += budgets[i].budget;
+  }
+  if (const int32_t budget_mb = REXCVAR_GET(mk9_gpu_memory_budget_mb); budget_mb > 0) {
+    // Unified memory (every heap device-local on Mali, Adreno, PowerVR, Xclipse): count all of it against the one
+    // budget, as deko3d does.
+    usage.local_used += usage.shared_used;
+    usage.shared_used = 0;
+    usage.local_budget = uint64_t(budget_mb) << 20;
+    usage.shared_budget = 0;
   }
   usage.valid = true;
   return usage;

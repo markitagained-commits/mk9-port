@@ -82,6 +82,12 @@ function(rexglue_configure_target target_name)
         rexglue_switch_configure_target(${target_name} ${ARGN})
         return()
     endif()
+    if(ANDROID)
+        # One libmain.so for SDLActivity: see cmake/rexglue_android.cmake.
+        include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_android.cmake")
+        rexglue_android_configure_target(${target_name} ${ARGN})
+        return()
+    endif()
 
     target_sources(${target_name} PRIVATE
         ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp

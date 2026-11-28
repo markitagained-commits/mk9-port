@@ -90,6 +90,46 @@ bool GetRenderWindowPixelSize(uint32_t &width, uint32_t &height) {
   return true;
 }
 
+#elif defined(__ANDROID__)
+
+// android-port (2026-11-28): SDL's SDLActivity window; plume takes its ANativeWindow (VK_KHR_android_surface).
+// The ANativeWindow is destroyed when the app goes to the background and a new one comes back with it: the
+// swapchain is then rebuilt from the new handle (resize path). docs/android.md, "Lifecycle".
+namespace {
+SDL_Window *FindGameSdlWindow() {
+  int count = 0;
+  SDL_Window **windows = SDL_GetWindows(&count);
+  SDL_Window *sdl_window = (windows && count > 0) ? windows[0] : nullptr;
+  SDL_free(windows);
+  return sdl_window;
+}
+} // namespace
+
+bool GetNativeRenderWindow(plume::RenderWindow &out) {
+  SDL_Window *sdl_window = FindGameSdlWindow();
+  if (!sdl_window) {
+    RGPU_ERROR("No SDL window for the Vulkan surface");
+    return false;
+  }
+  out = static_cast<ANativeWindow *>(SDL_GetPointerProperty(SDL_GetWindowProperties(sdl_window),
+                                                            SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+  if (!out) {
+    RGPU_ERROR("SDL window has no ANativeWindow yet (app in the background?)");
+    return false;
+  }
+  return true;
+}
+
+bool GetRenderWindowPixelSize(uint32_t &width, uint32_t &height) {
+  SDL_Window *sdl_window = FindGameSdlWindow();
+  int w = 0, h = 0;
+  if (!sdl_window || !SDL_GetWindowSizeInPixels(sdl_window, &w, &h) || w <= 0 || h <= 0)
+    return false;
+  width = uint32_t(w);
+  height = uint32_t(h);
+  return true;
+}
+
 #else
 
 namespace {

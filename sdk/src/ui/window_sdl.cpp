@@ -42,6 +42,8 @@ REXCVAR_DEFINE_BOOL(window_start_minimized, false, "UI/Window",
 #include <SDL3/SDL_metal.h>
 
 #include <rex/ui/surface_mac.h>
+#elif REX_PLATFORM_ANDROID
+#include <rex/ui/surface_android.h>
 #else
 #include <X11/Xlib-xcb.h>
 #include <rex/ui/surface_gnulinux.h>
@@ -419,6 +421,16 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
       SDL_Metal_DestroyView(metal_view);
     }
   }
+#elif REX_PLATFORM_ANDROID
+  // android-port: SDL's SDLActivity owns the SurfaceView; its ANativeWindow is the Vulkan surface.
+  SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
+  if (allowed_types & Surface::kTypeFlag_AndroidNativeWindow) {
+    auto* native_window = static_cast<ANativeWindow*>(
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    if (native_window) {
+      return std::make_unique<AndroidNativeWindowSurface>(native_window, sdl_window_);
+    }
+  }
 #else
   SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
   if (allowed_types & Surface::kTypeFlag_WaylandSurface) {
@@ -607,6 +619,37 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
     default:
       break;
   }
+}
+
+void WindowSDL::HandleTouchEvent(SDL_Event& event) {
+  // android-port: fingers reach listeners as TouchEvents (the on-screen pad, rex::input::touch).
+  // SDL reports normalized [0, 1] coordinates; listeners get physical pixels like mouse events.
+  int pixel_w = 0, pixel_h = 0;
+  if (!SDL_GetWindowSizeInPixels(sdl_window_, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
+    return;
+  }
+  TouchEvent::Action action;
+  switch (event.type) {
+    case SDL_EVENT_FINGER_DOWN:
+      action = TouchEvent::Action::kDown;
+      break;
+    case SDL_EVENT_FINGER_UP:
+      action = TouchEvent::Action::kUp;
+      break;
+    case SDL_EVENT_FINGER_MOTION:
+      action = TouchEvent::Action::kMove;
+      break;
+    case SDL_EVENT_FINGER_CANCELED:
+      action = TouchEvent::Action::kCancel;
+      break;
+    default:
+      return;
+  }
+  // SDL finger ids are 64-bit; the pad only needs them distinct among the fingers down at once.
+  const uint32_t pointer_id = uint32_t(uint64_t(event.tfinger.fingerID) ^ (uint64_t(event.tfinger.fingerID) >> 32));
+  TouchEvent e(this, pointer_id, action, event.tfinger.x * float(pixel_w), event.tfinger.y * float(pixel_h));
+  WindowDestructionReceiver destruction_receiver(this);
+  OnTouchEvent(e, destruction_receiver);
 }
 
 }  // namespace rex::ui

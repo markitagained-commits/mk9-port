@@ -34,7 +34,13 @@
 #endif
 
 #if defined(MK9_BUILTIN_CONFIG)
-#include "mk9_builtin_config.h"  // generated from app/mk9_switch_defaults.toml (CMake)
+#include "mk9_builtin_config.h"  // generated from app/mk9_switch_defaults.toml or mk9_android_defaults.toml (CMake)
+#endif
+
+#if REX_PLATFORM_ANDROID
+namespace mk9::android {
+void ApplyQualityPreset();  // src/mk9_android_presets.cpp
+}
 #endif
 
 class Mk9App : public rex::ReXApp {
@@ -64,6 +70,11 @@ class Mk9App : public rex::ReXApp {
   }
 
   void OnPostInitLogging() override {
+#if REX_PLATFORM_ANDROID
+    // android-port: low / medium / high from the phone's RAM and SoC (src/mk9_android_presets.cpp), before the
+    // renderer reads its keys.
+    mk9::android::ApplyQualityPreset();
+#endif
     // The runtime defaults to no GPU plugin: select ReXGlue's Xenos implementation (stage 3, emulated GPU), keeping
     // an explicit command-line or config-file choice.
     if (!rex::cvar::HasNonDefaultValue("gpu_plugin")) {

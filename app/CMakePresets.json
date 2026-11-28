@@ -1,6 +1,10 @@
 {
     "version": 6,
-    "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 25,
+        "patch": 0
+    },
     "configurePresets": [
         {
             "name": "win-pc",
@@ -16,7 +20,11 @@
                 "REXGLUE_ENABLE_TRACY": "OFF",
                 "REXGLUE_USE_VULKAN": "ON"
             },
-            "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
         },
         {
             "name": "linux-pc",
@@ -30,11 +38,41 @@
                 "CMAKE_CXX_FLAGS": "-march=x86-64-v2",
                 "CMAKE_BUILD_TYPE": "RelWithDebInfo"
             },
-            "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "android-arm64",
+            "displayName": "Android arm64-v8a, NDK clang, Release (libmain.so; the APK is packaged by android/)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/../out/android",
+            "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+            "cacheVariables": {
+                "ANDROID_ABI": "arm64-v8a",
+                "ANDROID_PLATFORM": "android-29",
+                "ANDROID_STL": "c++_static",
+                "CMAKE_BUILD_TYPE": "Release",
+                "REXGLUE_ENABLE_TRACY": "OFF",
+                "REXGLUE_USE_VULKAN": "ON",
+                "SA2_GLSLANG_VALIDATOR": "${sourceDir}/../out/glslang/StandAlone/glslangValidator"
+            }
         }
     ],
     "buildPresets": [
-        { "name": "win-pc", "configurePreset": "win-pc" },
-        { "name": "linux-pc", "configurePreset": "linux-pc" }
+        {
+            "name": "win-pc",
+            "configurePreset": "win-pc"
+        },
+        {
+            "name": "linux-pc",
+            "configurePreset": "linux-pc"
+        },
+        {
+            "name": "android-arm64",
+            "configurePreset": "android-arm64"
+        }
     ]
 }

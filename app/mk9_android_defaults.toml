@@ -1,0 +1,36 @@
+# Mortal Kombat Komplete Edition, Android build: fixed settings compiled into libmain.so (src/mk9_app.h BuiltInConfig),
+# applied before the player's mk9.toml in the app's files folder
+# (/storage/emulated/0/Android/data/com.markita.mk9/files/mk9.toml), which may still override any of them key by key.
+#
+# android-port (2026-11-28): the Switch build's defaults (mk9_switch_defaults.toml) with the Vulkan back end of
+# Renut's renderer instead of deko3d. Resolution, frame cap and GPU memory budget come from the quality preset
+# (src/mk9_android_presets.cpp, mk9_quality_preset in mk9.toml), not from here, so the player's keys win.
+
+sa2_renderer_native = true
+sa2_renderer = "renut"
+renut_gpu_backend = "vulkan"
+sa2_renut_gamma_ramp = false
+sa2_shader_misses = ""
+
+# A log in the files folder (logs/), as the Switch keeps one on the SD card.
+log_level = "info"
+log_to_file = true
+
+sa2_cpu_enhancements = true
+sa2_noncpu_enhancements = true
+
+# Game files: read the game_root folder in the files folder directly (no second copy as an asset pack).
+asset_pack_build = false
+
+sa2_gpu_marks_categories = false
+
+usf4_deferred_async_submit = true
+usf4_deferred_slots_log2 = 12
+sa2_native_deferred_recording_naps = 0
+kernel_critsec_spin = 1024
+
+# The persistent Vulkan pipeline cache (cache/renut_pipelines.bin): first-time shader compiles happen once per phone.
+banjo_renut_pipeline_cache = true
+
+# The on-screen pad: shown while no controller is connected.
+touch_controls = "auto"

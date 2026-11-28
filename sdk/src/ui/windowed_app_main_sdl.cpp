@@ -34,9 +34,51 @@
 #include <shellapi.h>
 #endif
 
+#if REX_PLATFORM_ANDROID
+// SDL3 on Android: SDLActivity loads the app's shared library and calls SDL_main, which
+// SDL_main.h makes of the main() below.
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <filesystem>
+
+#include <rex/main_android.h>
+#include <rex/system.h>
+#endif
+
 namespace {
 
+#if REX_PLATFORM_ANDROID
+// android-port: the app's external files folder (/storage/emulated/0/Android/data/<package>/files) is the
+// data folder: mk9.toml, logs, saves, caches and game_root (the extracted disc, copied there by the user).
+// Visible over USB and in the Files app, no storage permission needed.
+void PrepareAndroidProcess() {
+  std::filesystem::path data;
+  if (const char* external = SDL_GetAndroidExternalStoragePath(); external && *external) {
+    data = external;
+  } else if (const char* internal = SDL_GetAndroidInternalStoragePath(); internal && *internal) {
+    data = internal;
+  }
+  if (!data.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(data, ec);
+    rex::SetAndroidDataFolder(data);
+    std::filesystem::current_path(data, ec);
+  }
+  // Touch is the on-screen pad's: SDL must not also synthesize mouse clicks from fingers (or the reverse).
+  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+  SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+  // Back is the pad's Back on Android TV remotes and the system gesture otherwise; keep the app running.
+  SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+  rex::InitializeAndroidSystemForApplicationContext();
+}
+#endif
+
 int RunWindowedApp(int argc, char** argv) {
+#if REX_PLATFORM_ANDROID
+  PrepareAndroidProcess();
+#endif
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();

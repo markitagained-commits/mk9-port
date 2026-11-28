@@ -36,6 +36,13 @@ elseif(WIN32)
 else()
     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
 endif()
+if(NOT REXGLUE_PLATFORM_SWITCH)
+    # android-port: the on-screen pad (on by default on Android only: touch_controls = auto).
+    target_sources(rexinput PRIVATE
+        touch/touch_controls.cpp
+        touch/touch_input_driver.cpp
+        touch/touch_overlay.cpp)
+endif()
 
 target_link_libraries(rexinput PUBLIC rexcore rexui)
 if(NOT REXGLUE_PLATFORM_SWITCH)

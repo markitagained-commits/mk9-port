@@ -23,6 +23,9 @@
 #include <rex/input/flags.h>
 #include <rex/input/input_driver.h>
 #include <rex/input/input_system.h>
+#if !REX_PLATFORM_SWITCH
+#include <rex/input/touch/touch_input_driver.h>
+#endif
 #include <rex/input/read_hook.h>  // sa2-nx (2026-10-20)
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
@@ -542,6 +545,16 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
       auto sdl_driver = std::make_unique<sdl::SDLInputDriver>(nullptr, 0);
       if (sdl_driver->Setup() == X_STATUS_SUCCESS) {
         input->AddDriver(std::move(sdl_driver));
+      }
+    }
+#endif
+
+#if !REX_PLATFORM_SWITCH
+    // android-port: the on-screen pad, a synthetic player-1 device like the keyboard pad (touch_controls).
+    {
+      auto touch_driver = std::make_unique<touch::TouchInputDriver>(nullptr, 0);
+      if (touch_driver->Setup() == X_STATUS_SUCCESS) {
+        input->AddDriver(std::move(touch_driver));
       }
     }
 #endif

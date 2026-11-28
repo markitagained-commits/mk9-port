@@ -1,0 +1,141 @@
+# android-port (2026-11-28): Android (arm64-v8a) builds.
+#
+#  sdk     Always. Builds the ReXGlue runtime (rexruntime, the Xenos GPU plugin, SDL3, the on-screen pad) with the NDK
+#          for Android: proof the platform layer compiles. Uses nothing from the game.
+#  apk     Only when the repository secret MK9_XEX_URL is set (a private link to YOUR default.xex) and, for Renut's
+#          shaders, MK9_RENUT_SHADER_CACHE_URL (a private link to out/pc/renut_gpu/shader_cache.cpp from your PC
+#          build). Runs codegen and builds the APK. Game code and shaders end up inside the APK, so it is NOT uploaded
+#          unless you ask with the upload_apk input: artifacts of a public repository can be downloaded by anyone
+#          signed in to GitHub. Nothing generated is ever committed (.gitignore).
+name: Android
+
+on:
+  push:
+    branches: [android-port]
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+    inputs:
+      upload_apk:
+        description: 'Upload the APK as an artifact (it contains code and shaders generated from your game; public repo artifacts are visible to any GitHub user)'
+        type: boolean
+        default: false
+
+env:
+  NDK_VERSION: 27.2.12479018
+
+jobs:
+  sdk:
+    name: SDK runtime for Android arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Third-party sources (cached)
+        id: thirdparty
+        uses: actions/cache@v4
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-${{ hashFiles('tools/fetch_thirdparty.py', 'sdk/thirdparty/CMakeLists.txt') }}
+
+      - name: Fetch third-party sources
+        if: steps.thirdparty.outputs.cache-hit != 'true'
+        run: python3 tools/fetch_thirdparty.py
+
+      - name: NDK and tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-${{ github.sha }}
+          restore-keys: ccache-android-
+
+      - name: Configure (NDK, android-29, arm64-v8a)
+        run: |
+          cmake --preset android-arm64 -S sdk \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache 2>&1 | tee configure.log
+
+      - name: Build the runtime
+        run: |
+          set -o pipefail
+          cmake --build sdk/out/build/android-arm64 --target rexruntime rexgpu-xenos -j 4 -- -k 0 2>&1 | tee build.log
+      - name: Errors (first 80)
+        if: failure()
+        run: grep -n "error:" build.log configure.log | head -80 || true
+
+      - name: Link check (libmain.so smoke test)
+        run: |
+          set -o pipefail
+          cmake -S android/smoke -B out/android-smoke -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_ENABLE_TRACY=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build out/android-smoke --target main -j 4 2>&1 | tee smoke.log
+          ls -la out/android-smoke/libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d out/android-smoke/libmain.so | grep NEEDED
+
+  apk:
+    name: Full APK (needs your default.xex)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    needs: sdk
+    env:
+      MK9_XEX_URL: ${{ secrets.MK9_XEX_URL }}
+      MK9_RENUT_SHADER_CACHE_URL: ${{ secrets.MK9_RENUT_SHADER_CACHE_URL }}
+    steps:
+      - name: Skip without the secret
+        if: env.MK9_XEX_URL == ''
+        run: echo "MK9_XEX_URL is not set; the full APK needs your own default.xex (docs/android.md)."
+      - uses: actions/checkout@v4
+        if: env.MK9_XEX_URL != ''
+      - uses: actions/cache@v4
+        if: env.MK9_XEX_URL != ''
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-${{ hashFiles('tools/fetch_thirdparty.py', 'sdk/thirdparty/CMakeLists.txt') }}
+      - name: Tools and the game's code
+        if: env.MK9_XEX_URL != ''
+        run: |
+          [ -d sdk/thirdparty/sdl3 ] || python3 tools/fetch_thirdparty.py
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang-18 libx11-xcb-dev libwayland-dev
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          mkdir -p assets/game_root
+          # Never echo the URL; the file stays in the runner (assets/ is ignored by git).
+          curl -fsSL "$MK9_XEX_URL" -o assets/game_root/default.xex
+          cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
+            -DREXGLUE_ENABLE_TRACY=OFF
+          cmake --build out/host --target rexglue
+          bash tools/codegen.sh
+          cmake -S sdk/thirdparty/glslang -B out/glslang -G Ninja -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF
+          ninja -C out/glslang glslangValidator
+      - name: Renut's shader cache
+        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+        run: |
+          mkdir -p out/pc/renut_gpu
+          curl -fsSL "$MK9_RENUT_SHADER_CACHE_URL" -o out/pc/renut_gpu/shader_cache.cpp
+      - uses: gradle/actions/setup-gradle@v4
+        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+        with:
+          gradle-version: '8.11.1'
+      - name: APK
+        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != ''
+        working-directory: android
+        run: |
+          gradle --no-daemon assembleRelease
+          ls -la app/build/outputs/apk/release/
+      - uses: actions/upload-artifact@v4
+        if: env.MK9_XEX_URL != '' && env.MK9_RENUT_SHADER_CACHE_URL != '' && github.event_name == 'workflow_dispatch' && inputs.upload_apk
+        with:
+          name: mk9-android-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 3

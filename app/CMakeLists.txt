@@ -90,8 +90,14 @@ set(MK9_SOURCES
 if(NOT REXGLUE_PLATFORM_SWITCH)
     # Switch profiler counters the native renderer calls (no-ops on PC).
     list(APPEND MK9_SOURCES src/me/me_pc_stubs.cpp)
-    # Sampling CPU profiler for PC tests (from nfsmw-nx via banjo-nx and sa2-nx).
-    list(APPEND MK9_SOURCES src/profiler/sa2_cpu_profile_pc.cpp)
+    if(NOT ANDROID)
+        # Sampling CPU profiler for PC tests (from nfsmw-nx via banjo-nx and sa2-nx).
+        list(APPEND MK9_SOURCES src/profiler/sa2_cpu_profile_pc.cpp)
+    endif()
+endif()
+if(ANDROID)
+    # android-port: low / medium / high quality presets picked from the phone (mk9_quality_preset).
+    list(APPEND MK9_SOURCES src/mk9_android_presets.cpp)
 endif()
 
 # Diagnostic builds only (temporary hooks generated under out/diag): extra sources, empty by default.
@@ -102,6 +108,9 @@ endif()
 
 if(WIN32)
     add_executable(mk9 WIN32 ${MK9_SOURCES})
+elseif(ANDROID)
+    # android-port: SDLActivity loads libmain.so and calls SDL_main (sdk/cmake/rexglue_android.cmake).
+    add_library(mk9 SHARED ${MK9_SOURCES})
 else()
     add_executable(mk9 ${MK9_SOURCES})
 endif()
@@ -188,7 +197,7 @@ foreach(_dep xxhash renderdoc)
 endforeach()
 
 # Settings template next to the executable, only when there is none yet (the copy there is the user's to edit).
-if(NOT REXGLUE_PLATFORM_SWITCH)  # the Switch writes its mk9.toml itself (DefaultConfigFile)
+if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID)  # the Switch and Android write their mk9.toml themselves (DefaultConfigFile)
     add_custom_command(TARGET mk9 POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/mk9.toml -DDST=$<TARGET_FILE_DIR:mk9>/mk9.toml
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
@@ -265,6 +274,43 @@ if(REXGLUE_PLATFORM_SWITCH)
         AUTHOR "Thorhax"
         VERSION "${MK9_VERSION}"
         ICON "${MK9_NRO_ICON}")
+endif()
+
+# --- Android (arm64-v8a) ----------------------------------------------------------------------------------------
+# android-port (2026-11-28), docs/android.md. Configure with the NDK (app/CMakePresets.json "android-arm64", or the
+# Gradle project in android/, which runs this tree through externalNativeBuild). Built like the Switch NRO: one binary
+# with the runtime linked whole, fixed settings compiled in, the player's mk9.toml written on first start.
+if(ANDROID)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk9_android_defaults.toml" MK9_BUILTIN_CONFIG)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk9_android.toml" MK9_PLAYER_CONFIG)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk9_game_files.txt" MK9_GAME_FILES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/mk9_android_defaults.toml" "${CMAKE_CURRENT_SOURCE_DIR}/mk9_android.toml"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/mk9_game_files.txt")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/mk9_builtin_config.h.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/builtin_config/mk9_builtin_config.h" @ONLY)
+    target_include_directories(mk9 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/builtin_config")
+    target_compile_definitions(mk9 PRIVATE MK9_BUILTIN_CONFIG=1 XXH_FORCE_MEMORY_ACCESS=0)
+
+    # mk9_register.cpp: one generated function of ~40,000 SetFunction calls run once (as on the Switch).
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" APPEND PROPERTY
+                 COMPILE_OPTIONS -O0)
+    # Code size is RAM on a 4 GB phone (the .so is mapped whole): ThinLTO over the game code and the app, and the
+    # generated code at -Os unless MK9_ANDROID_GAME_O2 (speed over ~25 % more code; measure on the device).
+    option(MK9_ANDROID_LTO "ThinLTO of the game code and the app (Android)" ON)
+    option(MK9_ANDROID_GAME_O2 "Generated game code at -O2 instead of -Os (Android)" OFF)
+    if(TARGET mk9_recomp AND NOT MK9_ANDROID_GAME_O2)
+        target_compile_options(mk9_recomp PRIVATE -Os)
+    endif()
+    if(MK9_ANDROID_LTO)
+        foreach(target mk9_recomp mk9)
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE -flto=thin)
+            endif()
+        endforeach()
+        target_link_options(mk9 PRIVATE -flto=thin "LINKER:--thinlto-jobs=4")
+    endif()
+    target_compile_options(mk9 PRIVATE -ffunction-sections -fdata-sections)
 endif()
 
 # mk9-nx (2026-10-20): Renut's Direct3D-level renderer (reNut by masterspike52, through banjo-nx and sa2-nx 1.0.3;

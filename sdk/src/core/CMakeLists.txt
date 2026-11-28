@@ -81,6 +81,30 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         seh_switch.cpp                # SEH interface; faults inside SEH scopes are fatal
         switch_libc_supplement.c      # pread, pwrite and friends: newlib declares them, libnx does not
     )
+elseif(ANDROID)
+    # Android (bionic). The POSIX layer, except: bionic has no ucontext
+    # functions (getcontext/makecontext/swapcontext), so fibers use the
+    # Switch's AAPCS64 assembly switch; shm_open is replaced by ASharedMemory
+    # inside memory_posix.cpp (REX_PLATFORM_ANDROID).
+    target_sources(rexcore PRIVATE
+        atomic_posix.cpp
+        clock_posix.cpp
+        dbg_posix.cpp
+        dynlib_posix.cpp
+        exception_handler_posix.cpp
+        filesystem_posix.cpp
+        fiber_switch.cpp              # aarch64 assembly context switch (also built for Android)
+        mapped_memory_posix.cpp
+        math_gcc.cpp
+        memory_posix.cpp
+        platform/console_posix.cpp
+        platform/env_posix.cpp
+        seh_posix.cpp
+        socket_posix.cpp
+        system_posix.cpp
+        system_android.cpp            # API level, ASharedMemory/ThreadSetName loaders
+        threading_posix.cpp
+    )
 elseif(UNIX)
     # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
     # is selected inside them with #if defined(__APPLE__).
@@ -128,6 +152,9 @@ target_include_directories(rexcore PRIVATE
 
 if(APPLE)
     target_link_libraries(rexcore PRIVATE pthread)
+elseif(ANDROID)
+    # bionic has pthread and rt inside libc; no separate libraries to link.
+    target_link_libraries(rexcore PRIVATE dl log android)
 elseif(UNIX)
     target_link_libraries(rexcore PRIVATE pthread rt dl)
 endif()

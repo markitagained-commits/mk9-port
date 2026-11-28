@@ -1,6 +1,6 @@
 /**
  * @file        rex/core/fiber_switch.cpp
- * @brief       rex::thread::Fiber backend for Horizon (aarch64, no ucontext)
+ * @brief       rex::thread::Fiber backend for Horizon and Android (aarch64, no ucontext)
  *
  * devkitA64 has no <ucontext.h>: newlib does not implement makecontext/swapcontext.
  * So the context switch is done by hand, in assembly.
@@ -29,9 +29,9 @@
 
 #include <rex/platform.h>
 
-#if REX_PLATFORM_SWITCH
-
 #include <rex/thread/fiber.h>
+
+#if REX_FIBER_AARCH64_ASM
 
 #include <cassert>
 #include <cstdint>
@@ -174,4 +174,4 @@ extern "C" [[noreturn]] void rex_fiber_trampoline(void) {
   std::abort();
 }
 
-#endif  // REX_PLATFORM_SWITCH
+#endif  // REX_FIBER_AARCH64_ASM

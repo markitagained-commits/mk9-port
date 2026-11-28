@@ -185,6 +185,13 @@ elseif(UNIX AND NOT APPLE)
         set(REX_PLATFORM "linux-${REX_TARGET_PROCESSOR}")
     endif()
     add_compile_definitions(REX_PLATFORM_LINUX=1)
+    if(ANDROID)
+        # Android (bionic, NDK clang). rex/platform.h sets REX_PLATFORM_ANDROID
+        # from __ANDROID__ and keeps REX_PLATFORM_LINUX on, as the Switch does,
+        # so the _posix layer is reused; what bionic lacks is handled in
+        # *_android branches (docs/android.md).
+        set(REX_PLATFORM "android-arm64")
+    endif()
 elseif(APPLE)
     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
         set(REX_PLATFORM "mac-amd64")
@@ -277,9 +284,9 @@ add_subdirectory(src/audio)
 add_subdirectory(src/graphics)
 add_subdirectory(src/system)
 add_subdirectory(src/kernel)
-if(NOT REXGLUE_PLATFORM_SWITCH)
-    # Host tools. Code generation runs on the PC; a Switch build compiles its
-    # output.
+if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID)
+    # Host tools. Code generation runs on the PC; a Switch or Android build
+    # compiles its output.
     add_subdirectory(src/codegen)
     add_subdirectory(src/rexglue)
 endif()

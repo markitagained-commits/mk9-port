@@ -89,6 +89,22 @@ endif()
 
 # sa2-nx: the shader steps run Python (the early alpha pass, and the host shaders' deko3d blobs on the Switch build):
 # found here too, as the Switch configure has no generator target that would find it first.
+if(ANDROID)
+    # android-port: Renut on plume's Vulkan back end. XenosRecomp (the shader translator) runs on the host, so an NDK
+    # tree cannot build it as the PC tree does: it takes the PC tree's translated shader cache, as the Switch build
+    # takes its own from a PC build (docs/android.md, "Shaders"). That cache is made from the player's disc.
+    set(MK9_ANDROID_RENUT_SHADER_CACHE_CPP "${CMAKE_SOURCE_DIR}/../out/pc/renut_gpu/shader_cache.cpp" CACHE FILEPATH
+        "Renut's Vulkan shader cache from a PC (Linux) build of this tree (out/pc/renut_gpu/shader_cache.cpp)")
+    function(banjo_renut_shader_cache_override TARGET)
+        if(NOT EXISTS "${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}")
+            message(FATAL_ERROR "No ${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}: build the PC (Linux) tree first "
+                                "(its target renut_shader_cache_gen), or set MK9_ANDROID_RENUT_SHADER_CACHE_CPP")
+        endif()
+        target_sources(${TARGET} PRIVATE "${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}")
+        set_source_files_properties("${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endfunction()
+endif()
+
 if(NOT Python3_EXECUTABLE)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
 endif()

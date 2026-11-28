@@ -29,6 +29,9 @@
 #include <rex/logging.h>
 #include <rex/platform/env.h>
 #include <rex/string.h>
+#if defined(__ANDROID__)
+#include <rex/main_android.h>
+#endif
 
 #include <dirent.h>
 #include <ftw.h>
@@ -135,6 +138,12 @@ std::filesystem::path GetExecutablePath() {
   }
 #endif
   return {};
+#elif defined(__ANDROID__)
+  // android-port: /proc/self/exe is /system/bin/app_process64 (the zygote), not the game. The
+  // app's external files folder plays the role of the executable's folder (mk9.toml, logs,
+  // game_root, saves), so a file name inside it is returned (rex/main_android.h).
+  const auto& data = rex::GetAndroidDataFolder();
+  return data.empty() ? std::filesystem::path() : data / "mk9";
 #else
   char buff[FILENAME_MAX] = "";
   readlink("/proc/self/exe", buff, FILENAME_MAX);
@@ -148,7 +157,10 @@ std::filesystem::path GetExecutableFolder() {
 }
 
 std::filesystem::path GetUserFolder() {
-#if defined(__SWITCH__)
+#if defined(__ANDROID__)
+  // android-port: no XDG and no useful HOME; the data goes next to the "executable", as on Switch.
+  return rex::GetAndroidDataFolder();
+#elif defined(__SWITCH__)
   // Horizon has no XDG_DATA_HOME, no HOME and no user database. The branch below
   // would end up in pw->pw_dir with pw NULL and kill the process at startup:
   // rex_app.cpp calls it to decide the data folder. On Switch the data goes next

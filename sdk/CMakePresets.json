@@ -139,6 +139,23 @@
             "displayName": "macOS ARM64",
             "description": "Multi-config build for macOS ARM64 using Clang",
             "inherits": "mac-arm64-base"
+        },
+        {
+            "name": "android-arm64",
+            "displayName": "Android arm64-v8a (NDK r27+, API 29)",
+            "description": "android-port: the runtime for Android phones; NDK clang through the NDK's toolchain file",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+            "cacheVariables": {
+                "ANDROID_ABI": "arm64-v8a",
+                "ANDROID_PLATFORM": "android-29",
+                "ANDROID_STL": "c++_static",
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_CXX_STANDARD": "23",
+                "REXGLUE_ENABLE_TRACY": "OFF",
+                "REXGLUE_USE_VULKAN": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -231,6 +248,10 @@
             "name": "mac-arm64-relwithdebinfo",
             "configurePreset": "mac-arm64",
             "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "android-arm64-release",
+            "configurePreset": "android-arm64"
         }
     ],
     "testPresets": [

@@ -302,7 +302,17 @@ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
 
 # Linux video and audio backends. Both video drivers are always built so the
 # one in use stays a runtime choice.
-if(UNIX AND NOT APPLE)
+if(ANDROID)
+    # Android: SDL's own activity, ANativeWindow surface and AAudio/OpenSL ES. No desktop backends.
+    set(SDL_X11               OFF CACHE BOOL "" FORCE)
+    set(SDL_WAYLAND           OFF CACHE BOOL "" FORCE)
+    set(SDL_ALSA              OFF CACHE BOOL "" FORCE)
+    set(SDL_PULSEAUDIO        OFF CACHE BOOL "" FORCE)
+    set(SDL_PIPEWIRE          OFF CACHE BOOL "" FORCE)
+    set(SDL_UNIX_CONSOLE_BUILD OFF CACHE BOOL "" FORCE)
+    # Touch drives the on-screen pad (rex::input::touch); SDL must not also turn fingers into mouse clicks.
+    set(SDL_HIDAPI ON CACHE BOOL "" FORCE)
+elseif(UNIX AND NOT APPLE)
     set(SDL_X11               ON  CACHE BOOL "" FORCE)
     set(SDL_WAYLAND           ON  CACHE BOOL "" FORCE)
     set(SDL_ALSA              ON  CACHE BOOL "" FORCE)

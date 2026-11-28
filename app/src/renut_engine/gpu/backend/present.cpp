@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include <plume_render_interface.h>
 
@@ -60,6 +61,13 @@ REXCVAR_DEFINE_BOOL(renut_vsync, true, "Nuts&Bolts/Graphics",
                     "Show each frame at the display's refresh: no tearing, and the game runs at "
                     "the refresh rate (frame_cap then only limits below it). Off shows frames at "
                     "once, with tearing.");
+
+// android-port (2026-11-28): a frame-rate cap for phones that cannot hold 60 (the low preset sets 30). The game's
+// own pacing stays as it is; Present waits until 1/cap after the previous frame's present. 0 = none.
+REXCVAR_DEFINE_INT32(mk9_fps_cap, 0, "MK9/Renderer",
+                     "Frames per second at most: 0 = none (the display's refresh with renut_vsync), 30 or 60. The "
+                     "Android quality preset sets it (low: 30)")
+    .range(0, 240);
 
 namespace renut::gpu {
 
@@ -588,10 +596,32 @@ int Video::PresentDone(uint64_t index) {
 #endif
 }
 
+namespace {
+// mk9_fps_cap: waits out the rest of this frame's 1/cap, outside the video lock (the UI pump's overlay presents and
+// the capture paths are not held up).
+void PaceToCap() {
+  const int32_t cap = REXCVAR_GET(mk9_fps_cap);
+  static std::chrono::steady_clock::time_point next{};
+  if (cap <= 0) {
+    next = {};
+    return;
+  }
+  const auto period = std::chrono::nanoseconds(1'000'000'000LL / cap);
+  const auto now = std::chrono::steady_clock::now();
+  if (next.time_since_epoch().count() != 0 && now < next) {
+    render_thread::WaitScope wait;
+    std::this_thread::sleep_until(next);
+  }
+  // Late frames do not bank time: the next deadline counts from now when this one was missed.
+  next = std::max(next + period, std::chrono::steady_clock::now());
+}
+} // namespace
+
 void Video::Present(const PresentImage *image) {
   auto &s = State();
   if (s.shutting_down.load(std::memory_order_acquire))
     return;
+  PaceToCap();
   std::lock_guard lock(s.mutex);
   if (!s.host_ready || s.shutting_down.load(std::memory_order_acquire))
     return;

@@ -10,6 +10,10 @@
  */
 
 #include <rex/rex_app.h>
+#if !REX_PLATFORM_SWITCH
+#include <rex/input/touch/touch_controls.h>
+#include <rex/input/touch/touch_overlay.h>
+#endif
 
 #include <cstdlib>
 
@@ -488,6 +492,13 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
     }
   });
 
+#if !REX_PLATFORM_SWITCH
+  // android-port: the on-screen pad. It draws nothing unless touch_controls asks for it (auto on Android).
+  if (rex::input::touch::TouchControlsEnabled()) {
+    touch_overlay_ = std::make_unique<rex::input::touch::TouchOverlayDialog>(imgui_drawer_.get());
+  }
+#endif
+
   OnCreateDialogs(imgui_drawer_.get());
 }
 
@@ -663,6 +674,7 @@ void ReXApp::OnDestroy() {
   achievement_notification_.reset();
   achievements_overlay_.reset();
   settings_overlay_.reset();
+  touch_overlay_.reset();
   console_overlay_.reset();
   debug_overlay_.reset();
   if (imgui_drawer_) {
