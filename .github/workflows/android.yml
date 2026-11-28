@@ -35,17 +35,28 @@ jobs:
 
       - name: Third-party sources (cached)
         id: thirdparty
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: sdk/thirdparty
-          key: thirdparty-${{ hashFiles('tools/fetch_thirdparty.py', 'sdk/thirdparty/CMakeLists.txt') }}
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
 
       - name: Fetch third-party sources
         if: steps.thirdparty.outputs.cache-hit != 'true'
         run: |
           # GitHub sometimes answers a runner's first clone of another repository with 403; retry with a pause.
-          for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && exit 0; echo "retry $i"; sleep $((i * 20)); done
-          exit 1
+          ok=0
+          for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && { ok=1; break; }; echo "retry $i"; sleep $((i * 20)); done
+          [ "$ok" = 1 ]
+
+      - name: Save third-party cache
+        if: steps.thirdparty.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
+
+      - name: Tracked third-party files from this commit (the cache may hold older copies)
+        run: git checkout -- sdk/thirdparty
 
       - name: NDK and tools
         run: |
@@ -100,14 +111,15 @@ jobs:
         run: echo "MK9_XEX_URL is not set; the full APK needs your own default.xex (docs/android.md)."
       - uses: actions/checkout@v4
         if: env.MK9_XEX_URL != ''
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: env.MK9_XEX_URL != ''
         with:
           path: sdk/thirdparty
-          key: thirdparty-${{ hashFiles('tools/fetch_thirdparty.py', 'sdk/thirdparty/CMakeLists.txt') }}
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
       - name: Tools and the game's code
         if: env.MK9_XEX_URL != ''
         run: |
+          git checkout -- sdk/thirdparty
           if [ ! -d sdk/thirdparty/sdl3 ]; then
             for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && break; sleep $((i * 20)); done
           fi
