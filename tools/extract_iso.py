@@ -2,13 +2,13 @@
 """Extracts an Xbox 360 game disc image (.iso, XDVDFS) into a folder and prints the information of its default.xex.
 
 Pure Python 3.8+, no dependencies and no external extraction tool. Stage 1 of the build: the result,
-assets/game_root, is the game folder that app/sa2_manifest.toml and the console build read.
+assets/game_root, is the game folder that app/mk9_manifest.toml and the console build read.
 
 Usage:
-    python3 tools/extract_iso.py "path/to/Mass Effect.iso"                 extract into assets/game_root
-    python3 tools/extract_iso.py "path/to/Mass Effect.iso" -o some/folder  extract somewhere else
-    python3 tools/extract_iso.py "path/to/Mass Effect.iso" --list          list the files, extract nothing
-    python3 tools/extract_iso.py "path/to/Mass Effect.iso" --xex-only      extract only default.xex
+    python3 tools/extract_iso.py "path/to/MK9.iso"                 extract into assets/game_root
+    python3 tools/extract_iso.py "path/to/MK9.iso" -o some/folder  extract somewhere else
+    python3 tools/extract_iso.py "path/to/MK9.iso" --list          list the files, extract nothing
+    python3 tools/extract_iso.py "path/to/MK9.iso" --xex-only      extract only default.xex
     python3 tools/extract_iso.py assets/game_root/default.xex --info       print the XEX header of an extracted game
 
 What it does:
@@ -29,7 +29,8 @@ import sys
 SECTOR = 2048
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 ATTR_DIRECTORY = 0x10
-MASS_EFFECT_TITLE_ID = 0x4D5307E8
+MK9_TITLE_ID = 0x575207FD          # Mortal Kombat Komplete Edition
+MK9_XEX_VERSION = 8                 # 0.0.0.8, the executable app/mk9_manifest.toml was made from
 MAX_DIRECTORY_BYTES = 256 << 20     # a directory table larger than this is a damaged image
 
 # Offsets where the game partition starts, by disc type (the volume descriptor is 32 sectors further).
@@ -202,6 +203,7 @@ def print_xex_info(path):
         print()
         print("== Key data ==")
         title_id = None
+        version = None
         if 0x00040006 in optional:                    # execution info
             fh.seek(optional[0x00040006])
             info = fh.read(24)
@@ -237,11 +239,15 @@ def print_xex_info(path):
             print("  Default stack size    : %s bytes" % f"{optional[0x00020200]:,}")
 
     print()
-    if title_id == MASS_EFFECT_TITLE_ID:
-        print("  >> The Title ID is that of Mass Effect (Xbox 360). Good.")
+    if title_id == MK9_TITLE_ID:
+        print("  >> The Title ID is that of Mortal Kombat Komplete Edition (Xbox 360). Good.")
+        if version is not None and version != MK9_XEX_VERSION:
+            print("  >> Note: this executable is version %d.%d.%d.%d; the port is made from 0.0.0.8. Its data files "
+                  "may not match the recompiled code." % ((version >> 28) & 0xF, (version >> 16) & 0xFFF,
+                                                         (version >> 8) & 0xFF, version & 0xFF))
     elif title_id is not None:
-        print("  >> Note: this port is written for Mass Effect 1 (Title ID %08X); this executable has %08X."
-              % (MASS_EFFECT_TITLE_ID, title_id))
+        print("  >> Note: this port is written for Mortal Kombat Komplete Edition (Title ID %08X); this executable "
+              "has %08X." % (MK9_TITLE_ID, title_id))
     print("The image base address and the entry point are the numbers the manifest and the overrides refer to.")
 
 

@@ -11,6 +11,13 @@ plugins {
 
 val repoRoot = rootProject.projectDir.parentFile
 val sdlJava = File(repoRoot, "sdk/thirdparty/sdl3/android-project/app/src/main/java")
+val gameFileListDir = layout.buildDirectory.dir("generated/mk9_assets").get().asFile
+
+val copyGameFileList by tasks.registering(Copy::class) {
+    from(File(repoRoot, "app/mk9_game_files.txt"))
+    into(gameFileListDir)
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(copyGameFileList) }
 
 android {
     namespace = "com.markita.mk9"
@@ -42,6 +49,8 @@ android {
     }
 
     sourceSets["main"].java.srcDirs(sdlJava, "src/main/java")
+    // The game file list (sizes and hashes, no game data) for SetupActivity's check: app/mk9_game_files.txt.
+    sourceSets["main"].assets.srcDirs(gameFileListDir)
 
     externalNativeBuild {
         cmake {

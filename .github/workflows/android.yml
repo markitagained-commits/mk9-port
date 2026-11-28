@@ -97,6 +97,36 @@ jobs:
           ls -la out/android-smoke/libmain.so
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d out/android-smoke/libmain.so | grep NEEDED
 
+  setup-ui:
+    # The first-start screen (SetupActivity: ISO picker and extractor) compiled against android.jar, plus the extractor
+    # logic run on a synthetic XDVDFS image made by tools/make_test_iso.py (no game data). Seconds; needs no secret.
+    name: Setup screen (javac + synthetic ISO)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile against android.jar
+        run: |
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" > /dev/null
+          mkdir -p out/setup-ui
+          javac -Xlint:all -Xlint:-options -source 17 -target 17 -d out/setup-ui \
+            -cp "$ANDROID_HOME/platforms/android-35/android.jar" \
+            android/app/src/main/java/com/markita/mk9/SetupActivity.java \
+            android/app/src/main/java/com/markita/mk9/IsoImage.java \
+            android/app/src/main/java/com/markita/mk9/XexInfo.java \
+            android/app/src/main/java/com/markita/mk9/TestAccess.java
+      - name: Extractor on a synthetic image
+        run: |
+          python3 tools/make_test_iso.py out/test.iso
+          javac -d out/setup-test -cp "$ANDROID_HOME/platforms/android-35/android.jar:out/setup-ui" \
+            android/test/IsoImageTest.java
+          java -cp "out/setup-test:out/setup-ui:$ANDROID_HOME/platforms/android-35/android.jar" IsoImageTest out/test.iso
+          python3 tools/extract_iso.py out/test.iso --list
+
   apk:
     name: Full APK (needs your default.xex)
     runs-on: ubuntu-24.04
