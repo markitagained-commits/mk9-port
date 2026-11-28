@@ -28,6 +28,7 @@
 
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/gpu/backend/backend.h"
+#include "renut_engine/gpu/render/format.h"  // android-port: g_decode_bc_on_cpu
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/native_window.h"
@@ -909,6 +910,18 @@ bool Video::CreateHostDevice() {
   s.backend_description =
       std::string(BackendName(ActiveBackend())) + " on " + s.device->getDescription().name;
   RGPU_INFO("Renderer: {}", s.backend_description);
+  {
+    // android-port: what the phone's GPU is and can do, for bug reports, and the BC fallback (Mali has no BC).
+    const auto &desc = s.device->getDescription();
+    const auto &caps = s.device->getCapabilities();
+    RGPU_INFO("GPU: {} | driver version 0x{:08X} | Vulkan {}.{}.{} | BC textures {} | geometry shaders {} | "
+              "descriptor indexing {}", desc.name, uint32_t(desc.driverVersion), (caps.apiVersion >> 22) & 0x7F,
+              (caps.apiVersion >> 12) & 0x3FF, caps.apiVersion & 0xFFF, caps.textureCompressionBC ? "yes" : "no",
+              caps.geometryShader ? "yes" : "no", caps.descriptorIndexing ? "yes" : "no");
+    renut::gpu::g_decode_bc_on_cpu = !caps.textureCompressionBC;
+    if (renut::gpu::g_decode_bc_on_cpu)
+      RGPU_WARN("No BC texture support: BC1-BC5 textures are decoded on the CPU to RGBA8/R8/RG8");
+  }
 
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
   if (!s.queue) {

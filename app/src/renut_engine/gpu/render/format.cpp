@@ -145,6 +145,8 @@ plume::RenderStencilOp ConvertStencilOp(u32 op) {
   }
 }
 
+bool g_decode_bc_on_cpu = false;
+
 TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) {
   using F = plume::RenderFormat;
   using C = TexelConversion;
@@ -154,7 +156,23 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
   auto expand = [](F host, C conversion, u32 guest_bytes, u32 host_bytes) {
     return TextureFormatInfo{host, conversion, 1, guest_bytes, host_bytes, false};
   };
-  auto bc = [](F host, u32 bytes) { return TextureFormatInfo{host, C::Copy, 4, bytes, bytes, true}; };
+  auto bc = [](F host, u32 bytes) {
+    if (g_decode_bc_on_cpu) {
+      // android-port: no BC on the device: decode the 4x4 blocks to an uncompressed format (as CTX1 is).
+      TextureFormatInfo info;
+      switch (host) {
+      case F::BC1_UNORM: info = {F::R8G8B8A8_UNORM, C::BC1, 4, bytes, 4 * 4 * 4, false}; break;
+      case F::BC2_UNORM: info = {F::R8G8B8A8_UNORM, C::BC2, 4, bytes, 4 * 4 * 4, false}; break;
+      case F::BC3_UNORM: info = {F::R8G8B8A8_UNORM, C::BC3, 4, bytes, 4 * 4 * 4, false}; break;
+      case F::BC4_UNORM: info = {F::R8_UNORM, C::BC4, 4, bytes, 4 * 4 * 1, false}; break;
+      case F::BC5_UNORM: info = {F::R8G8_UNORM, C::BC5, 4, bytes, 4 * 4 * 2, false}; break;
+      default: return TextureFormatInfo{host, C::Copy, 4, bytes, bytes, true};
+      }
+      info.decoded_blocks = true;
+      return info;
+    }
+    return TextureFormatInfo{host, C::Copy, 4, bytes, bytes, true};
+  };
 
   using T = GpuTextureFormat;
   switch (format) {
@@ -318,15 +336,117 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
     }
     break;
   case TexelConversion::CTX1:
+  case TexelConversion::BC1:
+  case TexelConversion::BC2:
+  case TexelConversion::BC3:
+  case TexelConversion::BC4:
+  case TexelConversion::BC5:
   case TexelConversion::Unsupported:
     break;
   }
 }
 
+namespace {
+
+// android-port: BC1-BC5 block decoders (standard little-endian blocks: the fetch's endian swap has already run, which
+// is what lets a BC-capable GPU read the same bytes as is). Each writes a 4x4 block at 'out', rows 'pitch' apart,
+// 'stride' bytes a texel, starting at component 'comp'.
+inline void Rgb565(uint16_t c, uint8_t rgb[3]) {
+  rgb[0] = Expand((c >> 11) & 31, 5);
+  rgb[1] = Expand((c >> 5) & 63, 6);
+  rgb[2] = Expand(c & 31, 5);
+}
+
+void DecodeColorBlock(const uint8_t *src, uint8_t *out, uint32_t pitch, bool four_colors_only) {
+  const uint16_t c0 = uint16_t(src[0] | (src[1] << 8)), c1 = uint16_t(src[2] | (src[3] << 8));
+  const uint32_t bits = uint32_t(src[4]) | (uint32_t(src[5]) << 8) | (uint32_t(src[6]) << 16) | (uint32_t(src[7]) << 24);
+  uint8_t palette[4][4];
+  Rgb565(c0, palette[0]);
+  Rgb565(c1, palette[1]);
+  palette[0][3] = palette[1][3] = 255;
+  if (c0 > c1 || four_colors_only) {
+    for (int c = 0; c < 3; ++c) {
+      palette[2][c] = uint8_t((2 * palette[0][c] + palette[1][c] + 1) / 3);
+      palette[3][c] = uint8_t((palette[0][c] + 2 * palette[1][c] + 1) / 3);
+    }
+    palette[2][3] = palette[3][3] = 255;
+  } else {
+    for (int c = 0; c < 3; ++c) {
+      palette[2][c] = uint8_t((palette[0][c] + palette[1][c] + 1) / 2);
+      palette[3][c] = 0;
+    }
+    palette[2][3] = 255;
+    palette[3][3] = 0;
+  }
+  for (uint32_t y = 0; y < 4; ++y)
+    for (uint32_t x = 0; x < 4; ++x)
+      std::memcpy(out + y * pitch + x * 4, palette[(bits >> (2 * (y * 4 + x))) & 3], 4);
+}
+
+void DecodeAlphaBlock(const uint8_t *src, uint8_t *out, uint32_t pitch, uint32_t stride) {
+  const uint32_t a0 = src[0], a1 = src[1];
+  uint8_t palette[8];
+  palette[0] = uint8_t(a0);
+  palette[1] = uint8_t(a1);
+  if (a0 > a1) {
+    for (uint32_t i = 1; i < 7; ++i)
+      palette[i + 1] = uint8_t(((7 - i) * a0 + i * a1 + 3) / 7);
+  } else {
+    for (uint32_t i = 1; i < 5; ++i)
+      palette[i + 1] = uint8_t(((5 - i) * a0 + i * a1 + 2) / 5);
+    palette[6] = 0;
+    palette[7] = 255;
+  }
+  uint64_t bits = 0;
+  for (int i = 0; i < 6; ++i)
+    bits |= uint64_t(src[2 + i]) << (8 * i);
+  for (uint32_t y = 0; y < 4; ++y)
+    for (uint32_t x = 0; x < 4; ++x)
+      out[y * pitch + x * stride] = palette[(bits >> (3 * (y * 4 + x))) & 7];
+}
+
+}  // namespace
+
 void DecodeBlockRow(TexelConversion conversion, const uint8_t *src, uint8_t *dst, uint32_t count,
                     uint32_t dst_row_pitch) {
-  if (conversion != TexelConversion::CTX1)
+  switch (conversion) {
+  case TexelConversion::BC1:
+    for (uint32_t b = 0; b < count; ++b, src += 8)
+      DecodeColorBlock(src, dst + size_t(b) * 16, dst_row_pitch, false);
     return;
+  case TexelConversion::BC2:
+    for (uint32_t b = 0; b < count; ++b, src += 16) {
+      uint8_t *out = dst + size_t(b) * 16;
+      DecodeColorBlock(src + 8, out, dst_row_pitch, true);
+      for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 4; ++x) {
+          const uint32_t nibble = (src[y * 2 + x / 2] >> (4 * (x & 1))) & 15;
+          out[y * dst_row_pitch + x * 4 + 3] = uint8_t(nibble * 17);
+        }
+    }
+    return;
+  case TexelConversion::BC3:
+    for (uint32_t b = 0; b < count; ++b, src += 16) {
+      uint8_t *out = dst + size_t(b) * 16;
+      DecodeColorBlock(src + 8, out, dst_row_pitch, true);
+      DecodeAlphaBlock(src, out + 3, dst_row_pitch, 4);
+    }
+    return;
+  case TexelConversion::BC4:
+    for (uint32_t b = 0; b < count; ++b, src += 8)
+      DecodeAlphaBlock(src, dst + size_t(b) * 4, dst_row_pitch, 1);
+    return;
+  case TexelConversion::BC5:
+    for (uint32_t b = 0; b < count; ++b, src += 16) {
+      DecodeAlphaBlock(src, dst + size_t(b) * 8, dst_row_pitch, 2);
+      DecodeAlphaBlock(src + 8, dst + size_t(b) * 8 + 1, dst_row_pitch, 2);
+    }
+    return;
+  case TexelConversion::CTX1:
+    break;
+  default:
+    return;
+  }
   // CTX1, as the game's own encoder writes it (EncodeBlockCTX1, 0x828D1580):
   // two endpoints A and B of two components, then a 2-bit palette entry per
   // texel, one byte per row, texel x in bits 2x. Entries 0 and 1 are A and B,

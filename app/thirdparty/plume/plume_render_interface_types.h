@@ -1792,6 +1792,12 @@ namespace plume {
         // Geometry shaders.
         bool geometryShader = false;
 
+        // android-port: BC1-BC5 sampled images (absent on Mali and most phone GPUs).
+        bool textureCompressionBC = true;
+
+        // android-port: the device's Vulkan version (VkPhysicalDeviceProperties::apiVersion; 0 when not Vulkan).
+        uint32_t apiVersion = 0;
+
         // Raytracing.
         bool raytracing = false;
         bool raytracingStateUpdate = false;

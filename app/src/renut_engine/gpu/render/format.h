@@ -158,6 +158,12 @@ enum class TexelConversion : u8 {
   R10G11B11,     // Fmt10_11_11: R 10, G 11, B 11 bits, UNORM, to RGBA16 UNORM
   Depth24,       // Fmt24_8 / Fmt24_8_Float: depth in the high 24 bits, to R32_FLOAT
   CTX1,          // 4x4 blocks of two-component (normal map) data, decoded to R8G8
+  // android-port: BC blocks decoded on the CPU when the device cannot sample BC (Mali, most phone GPUs).
+  BC1,           // to RGBA8
+  BC2,           // to RGBA8
+  BC3,           // to RGBA8
+  BC4,           // to R8
+  BC5,           // to R8G8
 };
 
 struct TextureFormatInfo {
@@ -176,6 +182,10 @@ struct TextureFormatInfo {
 // 'is_signed' picks the SNORM host format where one exists (all components
 // signed in the fetch constant).
 TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed);
+
+// android-port: true when the device has no BC sampling (textureCompressionBC); set once at device creation.
+// GetTextureFormatInfo then gives the BC formats as decoded_blocks formats (CPU decode to RGBA8 / R8 / R8G8).
+extern bool g_decode_bc_on_cpu;
 
 // Converts 'count' guest blocks (already byte-swapped per the fetch endian)
 // into host blocks.

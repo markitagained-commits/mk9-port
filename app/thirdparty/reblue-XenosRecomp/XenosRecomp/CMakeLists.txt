@@ -5,6 +5,9 @@ if (WIN32)
 endif()
 
 option(XENOS_RECOMP_RENUT "Recompile for reNut (Banjo-Kazooie: Nuts & Bolts)" OFF)
+# android-port (2026-11-28): no native DXC on the host (aarch64 Linux): compile through a separate DXC process
+# (tools/linux/dxc_pipe/dxc_server.cpp, an x86_64 build run with box64) named by XENOS_RECOMP_DXC_SERVER at run time.
+option(XENOS_RECOMP_DXC_PIPE "Compile shaders through an external DXC server process" OFF)
 
 set(SMOLV_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/smol-v/source")
 
@@ -20,8 +23,18 @@ add_executable(XenosRecomp
     shader_recompiler.h
     "${SMOLV_SOURCE_DIR}/smolv.cpp")
 
+if (XENOS_RECOMP_DXC_PIPE)
+    target_compile_definitions(XenosRecomp PRIVATE XENOS_RECOMP_DXC_PIPE)
+    # libstdc++ runs std::execution::par_unseq serially without TBB: with it, one DXC server per worker thread.
+    find_package(TBB QUIET)
+    if (TBB_FOUND)
+        target_link_libraries(XenosRecomp PRIVATE TBB::tbb)
+    endif()
+else()
+    target_link_libraries(XenosRecomp PRIVATE Microsoft::DirectXShaderCompiler)
+endif()
+
 target_link_libraries(XenosRecomp PRIVATE
-    Microsoft::DirectXShaderCompiler
     xxHash::xxhash
     libzstd_static
     fmt::fmt)

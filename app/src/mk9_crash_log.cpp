@@ -55,7 +55,11 @@ const PVOID g_handler = AddVectoredExceptionHandler(1, LogFatalException);
 #if defined(__linux__)
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <cstdio>
+#include <exception>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -68,6 +72,48 @@ const PVOID g_handler = AddVectoredExceptionHandler(1, LogFatalException);
 namespace {
 
 struct sigaction g_previous[32];
+
+// android-port: logs/crash.txt (relative to the data folder, the process's working directory on Android) gets one
+// line per fatal signal, written with plain open/write so it lands even when the logger cannot flush. Symbolize the
+// offset with: llvm-symbolizer --obj=libmain.so 0x<offset> (unstripped libmain.so from the build tree).
+void WriteCrashTxt(int sig, uintptr_t pc, const char* module, uintptr_t offset, uintptr_t fault) {
+  mkdir("logs", 0775);
+  const int fd = open("logs/crash.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0)
+    return;
+  char line[512];
+  const int n = std::snprintf(line, sizeof(line),
+                              "fatal signal %d (%s) at 0x%016llx (%s+0x%llx), fault address 0x%016llx, thread %d\n", sig,
+                              strsignal(sig), (unsigned long long)pc, module, (unsigned long long)offset,
+                              (unsigned long long)fault, int(gettid()));
+  if (n > 0)
+    (void)!write(fd, line, size_t(n < int(sizeof(line)) ? n : int(sizeof(line)) - 1));
+  close(fd);
+}
+
+// An uncaught C++ exception (std::terminate) is logged too, then aborts (which the SIGABRT handler also records).
+void OnTerminate() {
+  mkdir("logs", 0775);
+  const int fd = open("logs/crash.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd >= 0) {
+    char line[512];
+    const char* what = "unknown";
+    try {
+      if (auto e = std::current_exception())
+        std::rethrow_exception(e);
+    } catch (const std::exception& ex) {
+      what = ex.what();
+    } catch (...) {
+    }
+    const int n = std::snprintf(line, sizeof(line), "std::terminate: uncaught exception: %s\n", what);
+    if (n > 0)
+      (void)!write(fd, line, size_t(n < int(sizeof(line)) ? n : int(sizeof(line)) - 1));
+    close(fd);
+  }
+  REXLOG_CRITICAL("[crash] std::terminate (uncaught exception)");
+  rex::FlushLogging();
+  std::abort();
+}
 
 void LogFatalSignal(int sig, siginfo_t* info, void* context) {
   uintptr_t pc = 0;
@@ -83,6 +129,7 @@ void LogFatalSignal(int sig, siginfo_t* info, void* context) {
     name = std::strrchr(dl.dli_fname, '/') ? std::strrchr(dl.dli_fname, '/') + 1 : dl.dli_fname;
     base = reinterpret_cast<uintptr_t>(dl.dli_fbase);
   }
+  WriteCrashTxt(sig, pc, name, pc - base, reinterpret_cast<uintptr_t>(info->si_addr));
   REXLOG_CRITICAL("[crash] host signal {} ({}) at {:016X} ({}+0x{:X}), fault address {:016X}, thread {}", sig,
                   strsignal(sig), pc, name, pc - base, reinterpret_cast<uintptr_t>(info->si_addr), gettid());
   rex::FlushLogging();
@@ -92,6 +139,7 @@ void LogFatalSignal(int sig, siginfo_t* info, void* context) {
 }
 
 bool Install() {
+  std::set_terminate(OnTerminate);
   for (int sig : {SIGILL, SIGFPE, SIGTRAP, SIGABRT}) {
     struct sigaction sa {};
     sa.sa_sigaction = LogFatalSignal;

@@ -4856,7 +4856,14 @@ namespace plume {
         allocatorInfo.device = vk;
         allocatorInfo.pVulkanFunctions = &vmaFunctions;
         allocatorInfo.instance = renderInterface->instance;
-        allocatorInfo.vulkanApiVersion = renderInterface->appInfo.apiVersion;
+        // android-port: never above the device's own version (VMA calls 1.2 core entry points otherwise, which a
+        // Vulkan 1.1 phone driver does not have).
+        VkPhysicalDeviceProperties vmaDeviceProperties = {};
+        vkGetPhysicalDeviceProperties(physicalDevice, &vmaDeviceProperties);
+        allocatorInfo.vulkanApiVersion = std::min(renderInterface->appInfo.apiVersion,
+                                                  VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(vmaDeviceProperties.apiVersion),
+                                                                      VK_API_VERSION_MINOR(vmaDeviceProperties.apiVersion), 0));
+        capabilities.apiVersion = vmaDeviceProperties.apiVersion;
 
         res = vmaCreateAllocator(&allocatorInfo, &allocator);
         if (res != VK_SUCCESS) {
@@ -4889,6 +4896,7 @@ namespace plume {
 
         // Fill capabilities.
         capabilities.geometryShader = deviceFeatures.features.geometryShader;
+        capabilities.textureCompressionBC = deviceFeatures.features.textureCompressionBC;
         capabilities.raytracing = rayTracingSupported;
         capabilities.raytracingStateUpdate = false;
         capabilities.sampleLocations = (sampleLocationProperties.sampleLocationSampleCounts != 0);

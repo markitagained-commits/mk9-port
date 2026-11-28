@@ -4,7 +4,11 @@
 #include <Windows.h>
 #endif
 
+#ifdef XENOS_RECOMP_DXC_PIPE
+#include "dxc_pipe.h"
+#else
 #include <dxcapi.h>
+#endif
 
 #ifdef RENUT_RECOMP
 #include <algorithm>

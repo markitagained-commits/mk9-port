@@ -1,5 +1,189 @@
 #include "dxc_compiler.h"
 
+#ifdef XENOS_RECOMP_DXC_PIPE
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <algorithm>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// The same arguments the in-process path passes, as UTF-8 for the server (tools/linux/dxc_pipe/dxc_server.cpp).
+namespace
+{
+bool WriteAll(int fd, const void* data, size_t n)
+{
+    auto* p = static_cast<const char*>(data);
+    while (n)
+    {
+        const ssize_t done = write(fd, p, n);
+        if (done <= 0)
+            return false;
+        p += done;
+        n -= size_t(done);
+    }
+    return true;
+}
+
+bool ReadAll(int fd, void* data, size_t n)
+{
+    auto* p = static_cast<char*>(data);
+    while (n)
+    {
+        const ssize_t done = read(fd, p, n);
+        if (done <= 0)
+            return false;
+        p += done;
+        n -= size_t(done);
+    }
+    return true;
+}
+}
+
+namespace
+{
+// The server is restarted after this many compiles (XENOS_RECOMP_DXC_RESTART overrides): DXC under an emulator grows
+// to over a gigabyte in a few hundred compiles.
+int RestartInterval()
+{
+    const char* value = std::getenv("XENOS_RECOMP_DXC_RESTART");
+    return value && *value ? std::max(1, std::atoi(value)) : 150;
+}
+
+void StartServer(int& toServer, int& fromServer, int& serverPid)
+{
+    const char* server = std::getenv("XENOS_RECOMP_DXC_SERVER");
+    if (server == nullptr || *server == '\0')
+    {
+        fprintf(stderr, "XENOS_RECOMP_DXC_SERVER is not set (the DXC server command)\n");
+        std::abort();
+    }
+    signal(SIGPIPE, SIG_IGN);
+    int down[2], up[2];
+    if (pipe(down) != 0 || pipe(up) != 0)
+        std::abort();
+    serverPid = fork();
+    if (serverPid == 0)
+    {
+        dup2(down[0], 0);
+        dup2(up[1], 1);
+        close(down[0]); close(down[1]); close(up[0]); close(up[1]);
+        execl("/bin/sh", "sh", "-c", server, (char*)nullptr);
+        _exit(127);
+    }
+    close(down[0]);
+    close(up[1]);
+    toServer = down[1];
+    fromServer = up[0];
+}
+
+void StopServer(int& toServer, int& fromServer, int& serverPid)
+{
+    if (toServer >= 0)
+        close(toServer);
+    if (fromServer >= 0)
+        close(fromServer);
+    if (serverPid > 0)
+    {
+        kill(serverPid, SIGTERM);
+        waitpid(serverPid, nullptr, 0);
+    }
+    toServer = fromServer = serverPid = -1;
+}
+}
+
+DxcCompiler::DxcCompiler()
+{
+    StartServer(toServer, fromServer, serverPid);
+}
+
+DxcCompiler::~DxcCompiler()
+{
+    StopServer(toServer, fromServer, serverPid);
+}
+
+IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixelShader, bool compileLibrary, bool compileSpirv,
+                               bool deko3d)
+{
+    std::vector<std::string> args;
+    if (compileLibrary)
+        args.push_back("-T lib_6_3");
+    else
+        args.push_back(compilePixelShader ? "-T ps_6_0" : "-T vs_6_0");
+    args.push_back("-HV 2021");
+    args.push_back("-all-resources-bound");
+    if (compileSpirv)
+    {
+        args.push_back("-spirv");
+        args.push_back("-fvk-use-dx-layout");
+        if (!compilePixelShader && !deko3d)
+            args.push_back("-fvk-invert-y");
+        if (deko3d)
+            args.push_back("-DBANJO_DEKO3D");
+    }
+    else
+    {
+        args.push_back("-Wno-ignored-attributes");
+        args.push_back("-Qstrip_reflect");
+    }
+    args.push_back("-Qstrip_debug");
+#ifdef REBLUE_RECOMP
+    args.push_back("-DREBLUE_RECOMP");
+#elif defined(RENUT_RECOMP)
+    args.push_back("-DRENUT_RECOMP");
+#elif defined(UNLEASHED_RECOMP)
+    args.push_back("-DUNLEASHED_RECOMP");
+#endif
+    std::string packed;
+    for (const std::string& arg : args)
+    {
+        packed += arg;
+        packed.push_back('\0');
+    }
+    const uint32_t header[4] = {0x51435844u, uint32_t(args.size()), uint32_t(packed.size()), uint32_t(shaderSource.size())};
+    static thread_local int compiles = 0;
+    if (++compiles % RestartInterval() == 0)
+    {
+        StopServer(toServer, fromServer, serverPid);
+        StartServer(toServer, fromServer, serverPid);
+    }
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        if (attempt)
+        {
+            // The server died (out of memory, usually): a new one, and the same shader again.
+            fprintf(stderr, "DXC server: lost, restarting\n");
+            StopServer(toServer, fromServer, serverPid);
+            StartServer(toServer, fromServer, serverPid);
+        }
+        uint32_t reply[2];
+        if (!WriteAll(toServer, header, sizeof(header)) || !WriteAll(toServer, packed.data(), packed.size()) ||
+            !WriteAll(toServer, shaderSource.data(), shaderSource.size()) || !ReadAll(fromServer, reply, sizeof(reply)))
+            continue;
+        auto* blob = new IDxcBlob;
+        blob->data.resize(reply[1]);
+        if (reply[1] && !ReadAll(fromServer, blob->data.data(), reply[1]))
+        {
+            blob->Release();
+            continue;
+        }
+        if (reply[0] != 0)
+        {
+            fwrite(blob->data.data(), 1, blob->data.size(), stderr);
+            fputc('\n', stderr);
+            blob->Release();
+            return nullptr;
+        }
+        return blob;
+    }
+    fprintf(stderr, "DXC server: no reply twice; shader skipped\n");
+    return nullptr;
+}
+
+#else
+
 DxcCompiler::DxcCompiler()
 {
     HRESULT hr = DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&dxcCompiler));
@@ -108,3 +292,5 @@ IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixe
 
     return object;
 }
+
+#endif // XENOS_RECOMP_DXC_PIPE

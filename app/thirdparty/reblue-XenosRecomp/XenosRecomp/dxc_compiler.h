@@ -2,7 +2,13 @@
 
 struct DxcCompiler
 {
+#ifdef XENOS_RECOMP_DXC_PIPE
+    int toServer = -1;
+    int fromServer = -1;
+    int serverPid = -1;
+#else
     IDxcCompiler3* dxcCompiler = nullptr;
+#endif
 
     DxcCompiler();
     ~DxcCompiler();
