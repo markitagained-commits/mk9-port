@@ -33,8 +33,11 @@ Measure RSS on device first; then cut texture budget and heap. Realistic floor ~
 ## 9. In-game live settings menu
 Settings currently apply on next start.
 
-## 10. Performance
-Dynamic resolution (360p/540p steps), pin game threads to big cores, toggles for shadows/bloom/DOF/motion blur.
+## 10. Performance settings (must be REAL)
+Dynamic resolution (360p/540p steps), pin game threads to big cores, toggles for shadows/bloom/DOF/motion blur, max
+texture size. Owner's rule: every setting must change what the renderer actually does. Before shipping one, prove it
+on device or in a capture (FPS/RSS/GPU time before vs after, or a screenshot diff). No placeholder or no-op toggles;
+hide any setting that isn't wired yet.
 
 ## 11. Hand-port ReXGlue v0.10.1-v0.12.0 fixes
 Movie packing, CPU edge cases, GPU draw sizing. Fork vendors SDK at v0.10.0.
