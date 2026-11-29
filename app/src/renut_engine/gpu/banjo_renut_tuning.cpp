@@ -4,6 +4,7 @@
 #include <rex/frame_latency.h>
 #include "renut_engine/display_sync.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc8)
 #include "renut_engine/gpu/banjo_renut_record.h"
 #if defined(PLUME_DEKO3D)
 #include "renut_engine/gpu/banjo_renut_deko3d.h"
@@ -564,8 +565,10 @@ struct Saver {
 Saver g_saver;
 
 void SaveNow(const char *why) {
-  if (g_saver.device && g_saver.device->savePipelineCache())
+  if (g_saver.device && g_saver.device->savePipelineCache()) {
     REXLOG_INFO("[renut] pipeline cache saved ({})", why);
+    mk9::perf::Event("pipeline cache saved (%s)", why);  // android-port (vc8)
+  }
 }
 
 // The PMULL fingerprint against its bit-by-bit reference over lengths 0-300 (every tail and fold path) of
@@ -1527,6 +1530,7 @@ void OnDeviceCreated(plume::RenderDevice *device) {
     const bool quiet = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_renut_cache_save_quiet));
     uint64_t saved_builds = g_pipelines_built.load(std::memory_order_relaxed);
     int64_t last_save = SteadyMs();
+    bool saved_once = false;
     for (;;) {
       if (g_saver.cv.wait_for(lock, std::chrono::seconds(quiet ? 5 : 60), [] { return g_saver.stop; }))
         return;
@@ -1537,15 +1541,26 @@ void OnDeviceCreated(plume::RenderDevice *device) {
         const uint64_t builds = g_pipelines_built.load(std::memory_order_relaxed);
         const int64_t now = SteadyMs();
         const int64_t since_build = now - g_last_build_ms.load(std::memory_order_relaxed);
-        if (builds != saved_builds && now - last_save >= 60000 && (since_build >= 15000 || now - last_save >= 300000)) {
+        // android-port (vc8): the first save may come 20 s after the start (it was 60 s): a phone session is often short
+        // and Android kills a background app without a goodbye, so a first run lost every pipeline it compiled.
+        const int64_t min_gap = saved_once ? 60000 : 20000;
+        if (builds != saved_builds && now - last_save >= min_gap && (since_build >= 15000 || now - last_save >= 300000)) {
           SaveNow(since_build >= 15000 ? "no pipeline built for 15 s" : "5 minutes of compiling");
           saved_builds = builds;
           last_save = now;
+          saved_once = true;
         }
       }
       lock.lock();
     }
   });
+}
+
+// android-port (vc8): a save now, from any thread (the app going to the background: renut_engine/perf/mk9_perf.cpp).
+// plume serialises saves; nothing is written when the driver's cache has not grown.
+void SavePipelineCacheNow(const char *why) {
+  if (PipelineCacheOn())
+    SaveNow(why);
 }
 
 void BeforeDeviceDestroyed() {

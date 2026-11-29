@@ -88,9 +88,10 @@ public class MK9Activity extends SDLActivity {
         if (vibrator != null && vibrator.hasVibrator() && Build.VERSION.SDK_INT >= 29) {
             tick = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK);
         }
-        if (settings.getBoolean(SettingsActivity.PREF_OVERLAY, false)) {
+        if (settings.getBoolean(SettingsActivity.PREF_OVERLAY, SettingsActivity.overlayDefault(this))) {
             startPerformanceOverlay();
         }
+        overlayHandler.postDelayed(thermalFeed, 3000);
     }
 
     // first_frame: the game reports presented frames (nativeGameFps, src/mk9_android_jni.cpp).
@@ -110,12 +111,37 @@ public class MK9Activity extends SDLActivity {
         }
     };
 
+    // vc8: the profiler's cpu line gets Android's thermal status and the battery temperature (logs/perf.txt).
+    private final Runnable thermalFeed = new Runnable() {
+        @Override public void run() {
+            try {
+                int status = -1;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) status = pm.getCurrentThermalStatus();
+                }
+                float batteryC = -1000f;
+                Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (battery != null) {
+                    int t = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+                    if (t != Integer.MIN_VALUE) batteryC = t / 10f;
+                }
+                nativeSetThermal(status, batteryC);
+            } catch (Throwable ignored) {
+            }
+            overlayHandler.postDelayed(this, 5000);
+        }
+    };
+
     @Override
     protected void onDestroy() {
         overlayHandler.removeCallbacks(keepLogcat);
         overlayHandler.removeCallbacks(firstFrame);
+        overlayHandler.removeCallbacks(thermalFeed);
         boolean finishing = isFinishing();
         if (finishing) {
+            // vc8: the profiler's summary and hot-spot samples before the process goes (logs/perf.txt).
+            try { nativePerfFlush(); } catch (Throwable ignored) { }
             CrashReport.gameEnded(this);
         }
         super.onDestroy();
@@ -133,6 +159,11 @@ public class MK9Activity extends SDLActivity {
 
     /** {average frame ms, 1 % low fps, frames over 36 ms} of the last second (src/mk9_android_jni.cpp). */
     private static native float[] nativeFrameStats();
+
+    /** vc8: {fps, frame ms, game thread ms, render thread ms, GPU ms (-1: none), profiler on} (mk9_android_jni.cpp). */
+    private static native float[] nativePerfStats();
+    private static native void nativePerfFlush();
+    private static native void nativeSetThermal(int status, float batteryC);
 
     private final Handler overlayHandler = new Handler(Looper.getMainLooper());
     private TextView overlay;
@@ -167,6 +198,21 @@ public class MK9Activity extends SDLActivity {
             float[] st = nativeFrameStats();
             if (st != null && st.length == 3 && st[0] > 0) {
                 sb.append(String.format(Locale.ROOT, "  %.1f ms  1%% low %.0f  >36ms %d", st[0], st[1], (int) st[2]));
+            }
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+        try {
+            float[] p = nativePerfStats();
+            if (p != null && p.length == 6 && p[5] > 0 && p[0] > 0) {
+                // Which of the three is the limit: the largest against the 16.7 ms budget.
+                String limit;
+                float gpu = p[4];
+                if (p[1] <= 17.7f) limit = "on pace";
+                else if (gpu >= 0 && gpu >= p[2] && gpu >= p[3]) limit = "GPU-bound";
+                else if (p[3] >= p[2]) limit = "RENDER-bound";
+                else limit = "GAME-bound";
+                sb.append(String.format(Locale.ROOT, "\ngame %.1f ms | render %.1f ms | GPU %s | %s", p[2], p[3],
+                        gpu >= 0 ? String.format(Locale.ROOT, "%.1f ms", gpu) : "n/a", limit));
             }
         } catch (UnsatisfiedLinkError ignored) {
         }

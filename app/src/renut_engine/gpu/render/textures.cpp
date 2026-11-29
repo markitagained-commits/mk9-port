@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/textures.cpp
  */
+#include <plume_perf.h>  // android-port (vc8): the tester profiler
 #include "renut_engine/gpu/render/textures.h"
 #include "mk9_button_icons.h"  // mk9-nx: the Switch button icons (app/src)
 
@@ -372,8 +373,12 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   const u32 endian = fetch.Endian();
   const bool is_3d = fetch.Dimension() == TextureDimension::Tex3D;
   const uint32_t run = is_3d ? 1 : TiledRunBlocks(bpb_log2);
+  // android-port (vc8): the tester profiler's texture time and bytes (BC decoded on the CPU counted apart).
+  const uint64_t perf_t0 = plume::perf::On() ? plume::perf::NowNs() : 0;
 
-  std::vector<uint8_t> row(size_t(blocks_w) * gbpb);
+  // android-port (vc8): the row buffer kept per thread (it was a heap allocation per level read).
+  thread_local std::vector<uint8_t> row;
+  row.resize(size_t(blocks_w) * gbpb);
   for (uint32_t z = 0; z < depth; ++z) {
     for (uint32_t y = 0; y < blocks_h; ++y) {
       const uint32_t sy = y + src.y_blocks;
@@ -413,6 +418,16 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
         ConvertTexels(info.conversion, row.data(), out, blocks_w);
     }
   }
+  if (perf_t0) {
+    const uint64_t ns = plume::perf::NowNs() - perf_t0;
+    const uint64_t bytes = uint64_t(dst_slice_pitch) * depth;
+    plume::perf::Add(plume::perf::kTextureReadNs, ns);
+    plume::perf::Add(plume::perf::kTextureReadBytes, bytes);
+    if (info.decoded_blocks) {
+      plume::perf::Add(plume::perf::kBcDecodeNs, ns);
+      plume::perf::Add(plume::perf::kBcDecodeBytes, bytes);
+    }
+  }
 }
 
 // Staging data read from guest memory at submission rather than at the draw,
@@ -430,6 +445,7 @@ std::vector<PendingFill> g_pending_fills;
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
+  plume::perf::Add(plume::perf::kTextureUploads);  // android-port (vc8)
   // banjo-nx (2026-10-19, render-thread proposal 1): the interval the guest bytes are read in: now, or at the next
   // kick's flush (FlushTextureFillsLocked, right after FlushVertexFillsLocked starts a new interval; a later one is
   // only more cautious).

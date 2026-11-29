@@ -122,6 +122,8 @@ add_library(mk9_renut_gpu OBJECT
     # banjo-nx (2026-10-19, latency batch 3): the display's refresh for the frame limiter (it reads the presents' fences)
     "${CMAKE_SOURCE_DIR}/src/renut_engine/display_sync.cpp"
     "${CMAKE_SOURCE_DIR}/src/renut_engine/perf/frame_stats.cpp"
+    # android-port (vc8): the built-in profiler (logs/perf.txt, logs/perf_samples.txt; on in the tester).
+    "${CMAKE_SOURCE_DIR}/src/renut_engine/perf/mk9_perf.cpp"
     # sa2-nx: banjo-nx's SDK and generated-code pieces the renderer uses (the frame latency probe from futari-nx, the
     # store cards switched off), app-side here.
     "${CMAKE_SOURCE_DIR}/src/renut_engine/sa2_compat/frame_latency.cpp"

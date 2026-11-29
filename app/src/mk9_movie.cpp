@@ -24,6 +24,7 @@
 // decoders with the same Y and U bytes.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -40,6 +41,8 @@
 #include <rex/logging.h>
 #include <rex/ppc.h>
 #include <rex/system/xmemory.h>
+
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): movie events in logs/perf.txt
 
 extern "C" {
 #include "libavcodec/avcodec.h"
@@ -279,6 +282,7 @@ REX_HOOK_RAW(sub_82D255C0) {  // Init
   if (!REXCVAR_GET(mk9_movie_ffmpeg) || !codec || !width || !height || (width | height) & 1 || extra_n > 4096) {
     if (REXCVAR_GET(mk9_movie_ffmpeg))
       REXLOG_WARN("[movie] {:08X}: FOURCC {:08X} {}x{}: the game's own decoder", table, fourcc, width, height);
+      mk9::perf::Event("movie codec %08X: FOURCC %08X %ux%u, the game's own decoder", table, fourcc, width, height);
     __imp__sub_82D255C0(ctx, base);
     return;
   }
@@ -301,6 +305,7 @@ REX_HOOK_RAW(sub_82D255C0) {  // Init
   d->packet = av_packet_alloc();
   if (avcodec_open2(d->av, codec, nullptr) < 0) {
     REXLOG_WARN("[movie] {:08X}: FFmpeg could not open {}; the game's own decoder", table, codec->name);
+    mk9::perf::Event("movie codec %08X: FFmpeg could not open %s; the game's own decoder", table, codec->name);
     __imp__sub_82D255C0(ctx, base);
     return;
   }
@@ -328,6 +333,7 @@ REX_HOOK_RAW(sub_82D255C0) {  // Init
   St32(base, table + 32, d->state);
   REXLOG_INFO("[movie] {:08X}: {} {}x{} ({} bytes of private data) decoded by FFmpeg", table, codec->name, width, height,
               extra_n);
+  mk9::perf::Event("movie codec %08X: %s %ux%u opened, decoded by FFmpeg", table, codec->name, width, height);
   if (Trace(n))
     REXLOG_INFO("[movie] Init({:08X} media {:08X} cb {:08X} ctx {:08X} player {:08X}) state {:08X} handle {}", table,
                 media, callback, callback_ctx, player, d->state, Ld32(base, d->state + 4232));
@@ -347,6 +353,8 @@ REX_HOOK_RAW(sub_82D25330) {  // Decode
     __imp__sub_82D25330(ctx, base);
     return;
   }
+  const auto perf_t0 = std::chrono::steady_clock::now();  // android-port (vc8)
+  const uint64_t perf_out0 = d->frames_out;
   while (d->ready.empty() && !d->eof) {
     if (!FeedOne(ctx, base, *d)) {
       d->eof = true;
@@ -356,6 +364,12 @@ REX_HOOK_RAW(sub_82D25330) {  // Decode
       avcodec_send_packet(d->av, nullptr);
       Collect(*d);
     }
+  }
+  if (d->frames_out != perf_out0) {
+    mk9::perf::CountMovie(uint32_t(d->frames_out - perf_out0),
+                          uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - perf_t0).count()));
+    if (perf_out0 == 0) mk9::perf::Event("movie codec %08X: first frame decoded", table);
   }
   const bool have = !d->ready.empty();
   if (out) St32(base, out, have ? d->FrameBytes() : 0);
@@ -438,6 +452,8 @@ REX_HOOK_RAW(sub_82D25280) {  // Close
     return;
   }
   REXLOG_INFO("[movie] {:08X}: closed after {} frames in, {} out", table, d->frames_in, d->frames_out);
+  mk9::perf::Event("movie codec %08X: closed after %llu frames in, %llu out", table,
+                   (unsigned long long)d->frames_in, (unsigned long long)d->frames_out);
   CallGuest(ctx, base, kPlayerUnregister, {d->player, Ld32(base, d->state + 4232)});
   St32(base, table + 32, d->state);
   CallGuest(ctx, base, kPlayerFree, {d->player, 25, table + 32});  // &p: table+32 holds the state's address

@@ -9,6 +9,7 @@
 #define VOLK_IMPLEMENTATION 
 
 #include "plume_vulkan.h"
+#include "plume_perf.h"  // android-port: the tester profiler's counters
 
 #include <algorithm>
 #include <cmath>
@@ -1191,11 +1192,15 @@ namespace plume {
             fprintf(stderr, "vmaCreateBuffer failed with error code 0x%X.\n", res);
             return;
         }
+        perf::AddGauge(perf::kGpuBufferBytes, int64_t(allocationInfo.size));
+        perf::AddGauge(perf::kGpuBuffers, 1);
     }
 
     VulkanBuffer::~VulkanBuffer() {
         if (vk != VK_NULL_HANDLE) {
             vmaDestroyBuffer(device->allocator, vk, allocation);
+            perf::AddGauge(perf::kGpuBufferBytes, -int64_t(allocationInfo.size));
+            perf::AddGauge(perf::kGpuBuffers, -1);
         }
     }
 
@@ -1336,6 +1341,8 @@ namespace plume {
             fprintf(stderr, "vmaCreateImage failed with error code 0x%X.\n", res);
             return;
         }
+        perf::AddGauge(perf::kGpuImageBytes, int64_t(allocationInfo.size));
+        perf::AddGauge(perf::kGpuImages, 1);
 
         createImageView(imageInfo.format);
     }
@@ -1355,6 +1362,10 @@ namespace plume {
 
         if (ownership && (vk != VK_NULL_HANDLE)) {
             vmaDestroyImage(device->allocator, vk, allocation);
+            if (allocation != VK_NULL_HANDLE) {
+                perf::AddGauge(perf::kGpuImageBytes, -int64_t(allocationInfo.size));
+                perf::AddGauge(perf::kGpuImages, -1);
+            }
         }
     }
     
@@ -1735,7 +1746,14 @@ namespace plume {
         }
 #   endif
 
+        const uint64_t perfStart = perf::On() ? perf::NowNs() : 0;
         VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+        if (perfStart) {
+            const uint64_t perfNs = perf::NowNs() - perfStart;
+            perf::Add(perf::kPipelinesCreated);
+            perf::Add(perf::kPipelineCreateNs, perfNs);
+            perf::Max(perf::kPipelineCreateMaxNs, perfNs);
+        }
 #   if defined(__SWITCH__)
         if (countMisses) {
             device->notePipelineCreation(res, creationFeedback, feedback);
@@ -2034,7 +2052,14 @@ namespace plume {
             pipelineInfo.pNext = &robustnessInfo;
         }
 
+        const uint64_t perfStart = perf::On() ? perf::NowNs() : 0;
         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+        if (perfStart) {
+            const uint64_t perfNs = perf::NowNs() - perfStart;
+            perf::Add(perf::kPipelinesCreated);
+            perf::Add(perf::kPipelineCreateNs, perfNs);
+            perf::Max(perf::kPipelineCreateMaxNs, perfNs);
+        }
 #   if defined(__SWITCH__)
         if (countMisses) {
             device->notePipelineCreation(res, creationFeedback, feedback);
@@ -2426,6 +2451,7 @@ namespace plume {
         writeDescriptor.pImageInfo = imageInfo;
         writeDescriptor.pTexelBufferView = texelBufferView;
 
+        perf::Scope perfScope(perf::kDescriptorWriteNs, perf::kDescriptorWrites);
         vkUpdateDescriptorSets(device->vk, 1, &writeDescriptor, 0, nullptr);
     }
 
@@ -2790,6 +2816,7 @@ namespace plume {
             else
 #endif
             {
+                perf::Scope perfScope(perf::kPresentNs);
                 res = vkQueuePresentKHR(commandQueue->queue->vk, &presentInfo);
             }
         }
@@ -3033,7 +3060,11 @@ namespace plume {
         assert(signalSemaphore != nullptr);
 
         VulkanCommandSemaphore *interfaceSemaphore = static_cast<VulkanCommandSemaphore *>(signalSemaphore);
-        VkResult res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, UINT64_MAX, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        VkResult res;
+        {
+            perf::Scope perfScope(perf::kAcquireNs);
+            res = vkAcquireNextImageKHR(commandQueue->device->vk, vk, UINT64_MAX, interfaceSemaphore->vk, VK_NULL_HANDLE, textureIndex);
+        }
 #   if defined(__SWITCH__)
         ReportSwitchDeviceLost(res, "vkAcquireNextImageKHR");
 #   endif
@@ -3554,6 +3585,7 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
 
+        perf::Add(perf::kDraws);
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
     }
     
@@ -3561,6 +3593,7 @@ namespace plume {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
 
+        perf::Add(perf::kDraws);
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
     }
 
@@ -3580,7 +3613,9 @@ namespace plume {
         }
         case VulkanPipeline::Type::Graphics: {
             const VulkanGraphicsPipeline *graphicsPipeline = static_cast<const VulkanGraphicsPipeline *>(interfacePipeline);
+            perf::Add(perf::kPipelineBindCalls);
             if (graphicsPipeline->vk != boundGraphicsPipeline) {
+                perf::Add(perf::kPipelineBinds);
                 vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline->vk);
                 boundGraphicsPipeline = graphicsPipeline->vk;
 
@@ -3898,6 +3933,7 @@ namespace plume {
         bufferCopy.dstOffset = dstBuffer.offset;
         bufferCopy.srcOffset = srcBuffer.offset;
         bufferCopy.size = size;
+        perf::Add(perf::kBufferCopies);
         vkCmdCopyBuffer(vk, interfaceSrcBuffer->vk, interfaceDstBuffer->vk, 1, &bufferCopy);
     }
 
@@ -3930,6 +3966,7 @@ namespace plume {
             imageCopy.imageExtent.width = srcLocation.placedFootprint.width;
             imageCopy.imageExtent.height = srcLocation.placedFootprint.height;
             imageCopy.imageExtent.depth = srcLocation.placedFootprint.depth;
+            perf::Add(perf::kTextureCopies);
             vkCmdCopyBufferToImage(vk, srcBuffer->vk, dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
         }
         else if ((dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT) && (srcLocation.type == RenderTextureCopyType::SUBRESOURCE)) {
@@ -4011,6 +4048,7 @@ namespace plume {
         bufferCopy.dstOffset = 0;
         bufferCopy.srcOffset = 0;
         bufferCopy.size = interfaceDstBuffer->desc.size;
+        perf::Add(perf::kBufferCopies);
         vkCmdCopyBuffer(vk, interfaceSrcBuffer->vk, interfaceDstBuffer->vk, 1, &bufferCopy);
     }
 
@@ -4229,6 +4267,7 @@ namespace plume {
         assert(setIndex < activeGraphicsPipelineLayout->descriptorSetLayouts.size());
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+        perf::Add(perf::kDescriptorSetBinds);
         vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
     }
 
@@ -4238,6 +4277,7 @@ namespace plume {
         assert(setIndex < pipelineLayout->descriptorSetLayouts.size());
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+        perf::Add(perf::kDescriptorSetBinds);
         vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
     }
 
@@ -4366,6 +4406,7 @@ namespace plume {
         VkResult res;
         {
             const std::scoped_lock queueLock(*queue->mutex);
+            perf::Scope perfScope(perf::kSubmitNs, perf::kSubmits);
             res = vkQueueSubmit(queue->vk, 1, &submitInfo, submitFence);
         }
 
@@ -4382,7 +4423,11 @@ namespace plume {
         assert(fence != nullptr);
 
         VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
-        VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
+        VkResult res;
+        {
+            perf::Scope perfScope(perf::kFenceWaitNs, perf::kFenceWaits);
+            res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
+        }
         if (res != VK_SUCCESS) {
 #       if defined(__SWITCH__)
             ReportSwitchDeviceLost(res, "vkWaitForFences");
@@ -5028,6 +5073,7 @@ namespace plume {
         }
 
         pipelineCacheSavedSize = initialData.size();
+        perf::AddGauge(perf::kPipelineCacheLoadedBytes, int64_t(initialData.size()));
         fprintf(stderr, "Pipeline cache: %s (%zu bytes loaded).\n", pipelineCachePath.c_str(), initialData.size());
     }
 

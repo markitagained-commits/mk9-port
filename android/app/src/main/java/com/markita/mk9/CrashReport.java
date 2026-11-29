@@ -257,6 +257,9 @@ final class CrashReport {
         device(c, sb);
         sb.append("\n=== System exit record (game process) ===\n");
         exitInfo(c, sb);
+        // vc8: the profiler (on in the tester): the last windows and the hottest spots.
+        sb.append("\n=== logs/perf.txt (tail; the whole file is in the zip) ===\n").append(orNone(readTail(new File(logs, "perf.txt"), 24 * 1024)));
+        sb.append("\n=== logs/perf_samples.txt (head) ===\n").append(orNone(readHead(new File(logs, "perf_samples.txt"), 8 * 1024)));
         sb.append("\n=== logs/crash.txt (tail) ===\n").append(orNone(readTail(new File(logs, "crash.txt"), 16384)));
         File gameLog = newestGameLog(logs);
         sb.append("\n=== GPU (from ").append(gameLog != null ? gameLog.getName() : "no game log").append(") ===\n");
@@ -481,7 +484,7 @@ final class CrashReport {
         List<File> files = new ArrayList<>();
         for (String n : new String[] { "crash_report.txt", "stage.txt", "stages.log", "tombstone_guard.txt", "crash.txt",
                 "logcat.txt", "logcat.final.txt", "logcat.txt.1", "logcat.txt.2", "logcat.txt.3", "logcat.prev.txt", "running.txt",
-                "running.reported.txt" }) {
+                "running.reported.txt", "perf.txt", "perf_samples.txt", "perf.prev.txt", "perf_samples.prev.txt" }) {
             File f = new File(logs, n);
             if (f.isFile()) files.add(f);
         }

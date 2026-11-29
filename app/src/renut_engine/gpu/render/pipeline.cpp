@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/pipeline.cpp
  */
+#include <plume_perf.h>  // android-port (vc8): the tester profiler
 #include "renut_engine/gpu/render/pipeline.h"
 
 #include <algorithm>
@@ -1079,6 +1080,7 @@ uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_
 
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs) {
   ++g_pipeline_lookups;  // sa2-nx
+  plume::perf::Add(plume::perf::kPipelineLookups);  // android-port (vc8)
   if (g_last_pipeline && std::memcmp(&g_last_key, &key, sizeof(key)) == 0)
     return g_last_pipeline;
   const bool memo_on = banjo::renut_gpu::PipelineMemoOn();
@@ -1100,6 +1102,7 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
   }
   uint8_t kind = 0;
   uint64_t memo_epoch = 0;
+  plume::perf::Add(plume::perf::kPipelineMisses);  // android-port (vc8): past the last-key check and the memo
   plume::RenderPipeline *result = GetPipelineSlow(key, inputs, kind, memo_epoch);
   if (memo_on && result) {
     // The least recent (way 1) goes; the new one takes way 0. (GetPipelineSlow may have filled this set for a generic

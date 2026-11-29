@@ -38,6 +38,8 @@
 #include <rex/thread/mutex.h>
 
 #include <cctype>
+#include <cstdio>
+#include <string>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -442,6 +444,9 @@ static bool IsValidPath(const std::string_view s, bool is_pattern) {
   return true;
 }
 
+// android-port (vc8): app/src/renut_engine/perf/mk9_perf.cpp (logs/perf.txt); weak, so other users of the SDK link.
+extern "C" __attribute__((weak)) void mk9_perf_event_c(const char* line);
+
 u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
                        ppc_ptr_t<X_OBJECT_ATTRIBUTES> object_attrs,
                        ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block, mapped_u64 allocation_size_ptr,
@@ -514,6 +519,24 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   }
 
   *handle_out = handle;
+  // android-port (2026-11-29, vc8): every open of a movie (MK9's intro logos and cutscenes are Movies\*.wmv, played by
+  // the XDK's XMV player) at warn, so a release log shows whether the game asked for it and what it got; also into
+  // logs/perf.txt through the app's profiler when it is linked in (weak).
+  {
+    std::string lower(target_path);
+    for (char& ch : lower) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (lower.find(".wmv") != std::string::npos || lower.find(".xmv") != std::string::npos ||
+        lower.find(".bik") != std::string::npos || lower.find("movies") != std::string::npos) {
+      REXLOG_WARN("[movie] NtCreateFile '{}' -> {:#x}{}", target_path, result,
+                  XSUCCEEDED(result) ? " (opened)" : " (FAILED: not found or not readable)");
+      if (&mk9_perf_event_c) {
+        char line[512];
+        std::snprintf(line, sizeof(line), "movie file open '%s' -> 0x%08X%s", target_path.c_str(), unsigned(result),
+                      XSUCCEEDED(result) ? " (opened)" : " (FAILED)");
+        mk9_perf_event_c(line);
+      }
+    }
+  }
   if (XFAILED(result)) {
     REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
   } else {

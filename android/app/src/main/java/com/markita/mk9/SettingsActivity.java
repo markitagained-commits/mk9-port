@@ -70,6 +70,10 @@ public class SettingsActivity extends Activity {
         col.addView(top);
         col.addView(text("Applied the next time the game starts. \"Preset\" leaves the choice to the quality preset.",
                 13, Color.rgb(150, 150, 150)));
+        if (CrashReport.marker(this).isFile() && CrashReport.gameProcessRunning(this)) {
+            col.addView(text("The game is running: changes are saved now and apply the next time it starts.", 13,
+                    Color.rgb(240, 200, 90)));
+        }
 
         list = col;
         section("Quality");
@@ -103,8 +107,9 @@ public class SettingsActivity extends Activity {
                 c("2 (less latency)", "true"));
         prefOption("Sustained performance mode", PREF_SUSTAINED, true,
                 "Steady clocks for long sessions instead of bursts that throttle (where the phone supports it).");
-        prefOption("FPS counter", PREF_OVERLAY, false,
-                "FPS, frame time (average, 1% low, frames over 36 ms), the app's memory and the phone's temperature.");
+        prefOption("FPS counter", PREF_OVERLAY, overlayDefault(this),
+                "FPS, frame time (average, 1% low, frames over 36 ms), the app's memory and the phone's temperature; "
+                + "with the profiler (tester): game thread / render thread / GPU ms a frame and which one limits.");
 
         section("On-screen controls");
         option("On-screen pad", "touch_controls", "auto", c("Auto", q("auto")), c("Always", q("on")),
@@ -122,6 +127,11 @@ public class SettingsActivity extends Activity {
     }
 
     static String q(String s) { return Mk9Config.quote(s); }
+
+    /** vc8: the tester shows the FPS counter (with the profiler's bottleneck line) unless it was turned off. */
+    static boolean overlayDefault(android.content.Context c) {
+        return c.getPackageName().endsWith(".tester");
+    }
 
     private void save() {
         try {

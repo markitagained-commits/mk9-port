@@ -3,6 +3,7 @@
 // appMainDraw), which banjo-nx's FPS code hooks already, so this keeps the numbers without those hooks: a game frame is
 // one D3DDevice_Swap, its length the time between two.
 #include "renut_engine/perf/frame_stats.h"
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): the tester profiler (logs/perf.txt)
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +42,7 @@ State& S() {
 
 void OnGameFrame() {
   banjo::renut_gpu::StatsGameFrame();
+  mk9::perf::OnGameFrame();
   State& s = S();
   std::lock_guard lock(s.mutex);
   const auto now = Clock::now();
@@ -84,6 +86,7 @@ void OnGameFrame() {
 
 void OnGpuFrame(double ms) {
   banjo::renut_gpu::StatsGpuFrame(ms);
+  mk9::perf::OnGpuFrame(ms);
   banjo::profiler::SetGpuFrameMs(ms);  // the profiler window's "GPU Frame" (package 27: nobody fed it before)
   State& s = S();
   std::lock_guard lock(s.mutex);
@@ -93,6 +96,7 @@ void OnGpuFrame(double ms) {
 
 void OnRenderThreadFrame(double busy_ms) {
   banjo::renut_gpu::StatsRenderThreadFrame(busy_ms);
+  mk9::perf::OnRenderFrame(busy_ms);
   // The profiler window (package 27): the render thread's frame ends with its present, so this is also the time
   // between two host presents ("Present"); one thread, as RecordHostPresent needs.
   banjo::profiler::SetRenderThreadMs(busy_ms);
@@ -107,6 +111,7 @@ void OnRenderThreadFrame(double busy_ms) {
 }
 
 void OnGameThreadWait(double ms) {
+  mk9::perf::OnGameWait(ms);
   State& s = S();
   std::lock_guard lock(s.mutex);
   s.wait_sum += ms;

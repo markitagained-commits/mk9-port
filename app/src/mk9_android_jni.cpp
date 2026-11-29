@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cstdint>
 
+#include "renut_engine/perf/mk9_perf.h"
+
 extern std::atomic<uint64_t> g_mk9_game_frames;  // src/mk9_frame_counter.cpp
 
 // MK9Activity's performance overlay: frames the game presented per second since the previous call (the UI thread
@@ -40,6 +42,28 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_markita_mk9_MK9Activity_native
   jfloatArray out = env->NewFloatArray(3);
   if (out) env->SetFloatArrayRegion(out, 0, 3, values);
   return out;
+}
+
+// android-port (vc8): the overlay's bottleneck line, {fps, frame ms, game thread ms, render thread ms, GPU ms (-1: no
+// timestamps), profiler on (1) or off (0)} of the last second (renut_engine/perf/mk9_perf.cpp).
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_markita_mk9_MK9Activity_nativePerfStats(JNIEnv* env, jclass) {
+  const bool on = mk9::perf::Running();
+  const mk9::perf::Live l = mk9::perf::GetLive();
+  const jfloat values[6] = {l.fps, l.frame_ms, l.game_ms, l.render_ms, l.gpu_ms, on ? 1.0f : 0.0f};
+  jfloatArray out = env->NewFloatArray(6);
+  if (out) env->SetFloatArrayRegion(out, 0, 6, values);
+  return out;
+}
+
+// The activity is finishing: the profiler's summary and samples written now (logs/perf.txt, logs/perf_samples.txt).
+extern "C" JNIEXPORT void JNICALL Java_com_markita_mk9_MK9Activity_nativePerfFlush(JNIEnv*, jclass) {
+  mk9::perf::Flush("the game was closed");
+}
+
+// PowerManager's thermal status and the battery temperature, every few seconds (perf.txt's cpu line).
+extern "C" JNIEXPORT void JNICALL Java_com_markita_mk9_MK9Activity_nativeSetThermal(JNIEnv*, jclass, jint status,
+                                                                                     jfloat battery_c) {
+  mk9::perf::SetThermal(int(status), float(battery_c));
 }
 
 #endif  // REX_PLATFORM_ANDROID

@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/draw.cpp
  */
+#include <plume_perf.h>  // android-port (vc8): the tester profiler
 #include "renut_engine/gpu/render/draw.h"
 
 #include <algorithm>
@@ -4241,6 +4242,7 @@ bool SameTargets(const Targets &a, const Targets &b) {
 }
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+  plume::perf::Scope perf_scope(plume::perf::kDrawTranslateNs, plume::perf::kDrawTranslates);  // android-port (vc8)
   ++g_trace_draws;
   auto &s = State();
   const GuestDevice device(device_state);

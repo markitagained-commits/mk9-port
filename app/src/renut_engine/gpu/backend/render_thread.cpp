@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "renut_engine/perf/frame_stats.h"
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): the tester profiler
+#include <plume_perf.h>
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/video.h"
@@ -239,6 +241,7 @@ Clock::duration g_waited{};
 thread_local bool t_render_thread = false;
 
 void Execute(Item &item) {
+  plume::perf::Add(plume::perf::kRenderItems);
   if (item.locked) {
     std::lock_guard lock(State().mutex);
     item.work();
@@ -258,6 +261,7 @@ void Run() {
 #endif
   banjo::renut_gpu::OnRenderThreadStart();  // banjo-nx: its core and priority on the Switch
   t_render_thread = true;
+  mk9::perf::RegisterRenderThread();  // android-port (vc8): its CPU time sampled (logs/perf_samples.txt)
   std::vector<Item> batch;
   for (;;) {
     {

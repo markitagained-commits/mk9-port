@@ -27,6 +27,8 @@
 #endif
 
 #include <rex/cvar.h>
+#include <plume_perf.h>
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): the tester profiler's pacing time
 
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/gpu_profile.h"
@@ -803,6 +805,7 @@ void PaceToCap() {
   const auto now = std::chrono::steady_clock::now();
   if (next.time_since_epoch().count() != 0 && now < next) {
     render_thread::WaitScope wait;
+    plume::perf::Scope perf_scope(plume::perf::kPacingSleepNs);
 #if defined(__ANDROID__) || defined(__linux__)
     // Absolute deadline on CLOCK_MONOTONIC (steady_clock's clock on bionic/glibc): no drift from relative sleeps.
     const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
@@ -832,6 +835,10 @@ void Video::Present(const PresentImage *image) {
     return;
   PresentLocked(s, image);
   s.last_guest_present_ms.store(NowMs(), std::memory_order_release);
+  if (static bool first = true; first) {  // android-port (vc8): when the game's first frame reached the screen
+    first = false;
+    mk9::perf::Event("first game present (Video::Present)");
+  }
   detail::LatencyTrimLocked(s);  // banjo-nx (2026-10-20, input latency, banjo_deko3d_latency_trim)
   {
     // The frame just submitted: the slot before the one SubmitAndAdvance moved to.

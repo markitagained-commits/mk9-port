@@ -131,9 +131,9 @@ public class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (crashReport != null) {
-            crashReport.setVisibility(CrashReport.reportFile(this).isFile() ? View.VISIBLE : View.GONE);
-        }
+        if (settings != null) settings.setEnabled(true);
+        // vc8: always there, so the logs zip (with logs/perf.txt and perf_samples.txt) can be shared after a normal run.
+        if (crashReport != null) crashReport.setVisibility(View.VISIBLE);
         new Thread(() -> {
             if (CrashReport.lastRunCrashed(this)) {
                 ui.post(() -> CrashReportDialog.show(this, false));
@@ -567,8 +567,11 @@ public class SetupActivity extends Activity {
 
     private void setStatus(String s) { status.setText(s); }
 
+    // vc8: the settings button is not part of this: it was disabled with the others in onCreate (while the game files
+    // are checked) and only showSetup enabled it again, so with the files complete (showHome) "Graphics & performance"
+    // stayed grayed out for good. Settings only edit mk9.toml, which the game reads when it starts: always editable here.
     private void setButtons(boolean on) {
-        settings.setEnabled(on);
+        settings.setEnabled(true);
         pickIso.setEnabled(on);
         pickFolder.setEnabled(on);
         resume.setEnabled(on);
@@ -644,8 +647,7 @@ public class SetupActivity extends Activity {
         col.addView(cancel);
         col.addView(settings);
         col.addView(gameFiles);
-        crashReport = button("Last crash report / logs", v -> CrashReportDialog.show(this, true));
-        crashReport.setVisibility(View.GONE);
+        crashReport = button("Logs, performance report, last crash (Share zip)", v -> CrashReportDialog.show(this, true));
         col.addView(crashReport);
         // Tester (build 4): Vulkan hook mode and the Khronos validation layer, persisted for the next Play.
         vkHooks = button("", v -> {
