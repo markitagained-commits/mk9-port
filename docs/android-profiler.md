@@ -41,3 +41,23 @@ All four are in the logs zip (first screen: "Logs, performance report, last cras
 perf.txt plus the head of perf_samples.txt are in the crash report.
 
 The FPS counter overlay (on by default in the tester) adds `game X ms | render Y ms | GPU Z ms | <limit>`.
+
+## Tester vc10 additions
+
+- `pass breaks` line: render passes ended a frame by reason — another framebuffer bound (and, of those, how many had
+  the very same attachments: merge candidates), a barrier that touched an attachment, a copy / resolve outside a
+  pass, a clear-only pass (no draw), other (command list end, queries); attachments whose LOAD was replaced because
+  nothing had written them (they had just left the UNKNOWN layout: Vulkan's UNDEFINED, contents already gone);
+  depth/stencil stores dropped (learned DONT_CARE, cvar `mk9_depth_store_skip`) and mispredicts (a use that read a
+  depth target whose store had been dropped: learning turns off for that target for good).
+- `pipe cache` line: driver cache hits / misses / no feedback for the window's pipeline creations
+  (VK_EXT_pipeline_creation_feedback), the cache file's size now, pipeline_list.bin records at start, and listed
+  pipelines queued / built ahead by the prebuild workers.
+- `pixel shaders` line: the window's distinct pixel shaders and the top 8 by draws x SPIR-V size (hash, draws a frame,
+  SPIR-V KB): a rough rank for where GPU time goes until per-draw GPU timing exists.
+- Events: `pipeline cache <path>: loaded (same key | earlier build's file) / rejected: <why>, N KB given to the
+  driver` at start; `input binding: <line>` for every line of the game's Config/Coalesced.ini naming an XboxTypeS_ key
+  (the game's own pad bindings); `movie: GetOutput writes I420 WxH to guest <addr>` and `movie: draw binds texture
+  <va>: <path>, base <phys>, ...` (up to 16 distinct textures a movie: which Renut path each movie texture takes).
+- GPU ms: spans with an unavailable or wrapped timestamp are dropped (no more 51598329 ms); game thread CPU ms is per
+  thread (no more 118248359446 ms when Swap moves to another thread).

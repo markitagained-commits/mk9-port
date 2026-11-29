@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -271,6 +272,7 @@ bool FeedOne(PPCContext& ctx, uint8_t* base, Decoder& d) {
 
 extern "C" void mk9_renut_movie_open();   // renut_engine/gpu/render/textures.cpp (android-port, vc9)
 extern "C" void mk9_renut_movie_close();
+extern "C" void mk9_renut_movie_frame(uint32_t guest_va, uint32_t bytes);  // android-port (vc10), textures.cpp
 
 REX_EXTERN(__imp__sub_82D255C0);
 REX_HOOK_RAW(sub_82D255C0) {  // Init
@@ -415,6 +417,18 @@ REX_HOOK_RAW(sub_82D25390) {  // GetOutput
   d->ready.pop_front();
   std::memcpy(Raw(base, buffer), f.yuv.data(), f.yuv.size());
   Mark(base, buffer, f.yuv.size());
+  // android-port (vc10): where the player takes the frames from (perf.txt), once per buffer address, so the next
+  // device log shows whether the textures the movie draw samples are this buffer (textures.cpp logs their addresses).
+  {
+    static std::atomic<uint32_t> last_logged{0};
+    mk9_renut_movie_frame(buffer, static_cast<uint32_t>(f.yuv.size()));
+    if (last_logged.exchange(buffer) != buffer) {
+      char line[160];
+      std::snprintf(line, sizeof(line), "movie: GetOutput writes I420 %ux%u (%u bytes) to guest %08X", d->width,
+                    d->height, static_cast<uint32_t>(f.yuv.size()), buffer);
+      mk9::perf::Event("%s", line);
+    }
+  }
   if (size_out) St32(base, size_out, static_cast<uint32_t>(f.yuv.size()));
   if (flags_out) St32(base, flags_out, 0);
   if (time_out) St64(base, time_out, static_cast<uint64_t>(f.time_ms));

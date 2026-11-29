@@ -483,6 +483,10 @@ REXCVAR_DEFINE_INT32(banjo_renut_upload_trim_frames, 900, "Banjo",
                      "released after 60 frames without a heavy frame was made again by the next one on the render "
                      "thread, mid-draw (a 32 MB heap allocation and its GPU mapping)")
     .range(8, 3600);
+REXCVAR_DEFINE_BOOL(mk9_depth_store_skip, true, "MK9/Renderer",
+                    "android-port (tester vc10): a depth/stencil target whose stored contents were overwritten unread "
+                    "120 times in a row ends its passes with STORE_OP_DONT_CARE (Mali tile bandwidth); the first use "
+                    "that reads them turns it off for that target for good (counted in perf.txt)");
 REXCVAR_DEFINE_BOOL(banjo_renut_precise_barriers, true, "Banjo/Enhancements",
                     "Renut's renderer (Vulkan): plume's barriers take their access masks from the layouts and the "
                     "declared accesses instead of MEMORY_READ | MEMORY_WRITE on both sides, which NVK turns into "
@@ -1479,6 +1483,7 @@ void BeforeDeviceCreated() {
     return;
   g_precise_barriers_on = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_renut_precise_barriers));
   plume::SetVulkanPreciseBarriers(g_precise_barriers_on);
+  plume::SetVulkanDepthStoreSkip(REXCVAR_GET(mk9_depth_store_skip));  // android-port (vc10)
   // banjo_gpu_robustness_off (package 27, from banjo-nx's renderer): Renut's pipelines without buffer and image
   // robustness, so NVK drops its two descriptor index clamps from every texture handle. Renut's indices are in range by
   // construction: bindless slots below the 8,192 of the table (unused ones point at the null texture), constant

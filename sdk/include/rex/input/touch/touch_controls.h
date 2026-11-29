@@ -23,7 +23,8 @@
  *     8-way with a dead zone and wider diagonals, output as BOTH the left stick and the d-pad; the base follows a
  *     finger dragged past its rim so reversing is quick; lifting re-centres.
  *   - face buttons in the Xbox diamond (Y top, X left, B right, A bottom) = MK9 BP / FP / BK / FK, block (RT) big,
- *     LB / RB / LT smaller, LT+RT (X-ray) small, Back / Start small at the top centre.
+ *     RB Throw / LB Tag / LT Flip Stance smaller, LT+RT (X-ray) small, Back / Start small at the top centre
+ *     (vc10: each fighting button's Xbox input from touch_map_*; d-pad / stick / both from touch_controls_movement).
  *   - fingers slide: a finger dragged from a button onto another releases the first and presses the next.
  *
  * Layout file: touch_layout.toml in the data folder replaces the built-in layout (see SaveLayout for the format).
@@ -105,6 +106,8 @@ class TouchControls {
   void DrawItems(DrawList& out);
   float Opacity() const;
 
+  /// android-port (vc10): the built-in layout rebuilt from the cvars as they are now (touch_map_*, movement).
+  void ResetToDefaultLayout();
   bool LoadLayout(const std::filesystem::path& path, std::string* error = nullptr);
   bool SaveLayout(const std::filesystem::path& path) const;
 

@@ -133,6 +133,8 @@ X_STATUS TouchInputDriver::Setup() {
 #if REX_PLATFORM_ANDROID
   TouchControls::Get().SetPressFeedback(AndroidHapticTick);
 #endif
+  // android-port (vc10): the built-in layout from the cvars mk9.toml set (touch_map_*, touch_controls_movement).
+  TouchControls::Get().ResetToDefaultLayout();
   // A layout of the player's own (touch_layout.toml next to mk9.toml) replaces the built-in one.
   const auto folder = rex::filesystem::GetExecutableFolder();
   if (!folder.empty()) {

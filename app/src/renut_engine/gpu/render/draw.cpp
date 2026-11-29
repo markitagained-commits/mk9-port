@@ -2,6 +2,7 @@
  * @file    gpu/render/draw.cpp
  */
 #include <plume_perf.h>  // android-port (vc8): the tester profiler
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc10)
 #include "renut_engine/gpu/render/draw.h"
 
 #include <algorithm>
@@ -4974,6 +4975,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline};
   if (!pipeline || !BindTargets(targets))
     return false;
+  // android-port (tester vc10): the profiler's most-drawn pixel shaders.
+  if (plume::perf::On() && key.pixel_shader) {
+    const auto *ps_entry = static_cast<const ShaderCacheEntry *>(key.pixel_shader);
+    mk9::perf::CountPixelShaderDraw(ps_entry->hash, ps_entry->spirvSize);
+  }
   plume::RenderCommandList *cmd = s.command_list;
   // mk9-nx (2026-11-07, The Graveyard's black bars): a depth-only draw (no pixel shader, depth write on, test
   // GREATER-EQUAL) lays down depth for a mesh the next draws test against with another vertex shader. The two compute

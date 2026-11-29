@@ -56,6 +56,21 @@ enum Counter : uint32_t {
   kDecodeJobs,            // BC decode slices run on the worker pool (format.cpp)
   kDecodeQueueMax,        //   the deepest the pool's queue got (max)
   kMovieUploads,          // cutscene frames uploaded to their guest texture (mk9_movie.cpp)
+  // android-port (tester vc10)
+  kPipelineCacheHits,     // pipeline creations the driver reported as found in the pipeline cache (creation feedback)
+  kPipelineCacheMisses,   //   compiled from scratch
+  kPipelineCacheUnknown,  //   no valid feedback from the driver
+  kPassBreakFramebuffer,  // a render pass ended because another framebuffer was bound
+  kPassBreakBarrier,      //   because a barrier touched an attachment or a texture the pass could not keep open for
+  kPassBreakCopy,         //   for a copy / resolve / blit outside a pass
+  kPassBreakClearOnly,    //   a pass whose only work was a clear (flushed at its end)
+  kPassBreakOther,        //   command list end, queries, other
+  kLoadsSkippedInvalid,   // attachments that would have LOADed but whose contents were known undefined (validity tracking)
+  kStoresSkippedDepth,    // depth/stencil STORE turned into DONT_CARE (learned: its stores were never read)
+  kDepthStoreMispredicts, //   a use that read a depth target whose last pass did not store it (learning off for it)
+  kPassBreakSameTargets,  // of the framebuffer breaks, the new framebuffer had the very same attachments
+  kPrebuildQueued,        // listed pipelines queued for the prebuild workers (their shaders made)
+  kPrebuildBuilt,         //   built by a worker
   kCounterCount
 };
 
@@ -66,6 +81,8 @@ enum Gauge : uint32_t {
   kGpuImageBytes,
   kGpuImages,
   kPipelineCacheLoadedBytes,
+  kPipelineCacheSavedBytes,  // android-port (vc10): the cache file's size (loaded, then each save)
+  kPipelineListRecords,      //   records in pipeline_list.bin at the start
   kGaugeCount
 };
 

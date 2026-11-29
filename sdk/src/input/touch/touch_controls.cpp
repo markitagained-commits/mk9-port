@@ -39,6 +39,21 @@ REXCVAR_DEFINE_INT32(touch_controls_diagonal_bias, 6, "Input",
                      "down-forward / down-back are easier to hold")
     .range(0, 20);
 REXCVAR_DEFINE_BOOL(touch_controls_haptics, true, "Input", "A short vibration on every on-screen press");
+// android-port (tester vc10): the movement control, and which Xbox 360 input each fighting button sends.
+REXCVAR_DEFINE_STRING(touch_controls_movement, "joystick", "Input",
+                      "On-screen movement: joystick (floating stick on the left), dpad (fixed 8-way d-pad), both");
+// MK9's own Xbox 360 default (the game's manual / move-list docs; see BUILD_NOTES vc10): X FP, Y BP, A FK, B BK,
+// RT Block, RB Throw, LB Tag, LT Flip Stance, LT+RT X-Ray. Change one only after changing the same action in the game's
+// own controller setup. Values: A B X Y LB RB LT RT, or a combination with + ("LT+RT").
+REXCVAR_DEFINE_STRING(touch_map_fp, "X", "Input", "On-screen FP (front punch) button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_bp, "Y", "Input", "On-screen BP (back punch) button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_fk, "A", "Input", "On-screen FK (front kick) button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_bk, "B", "Input", "On-screen BK (back kick) button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_block, "RT", "Input", "On-screen BLOCK button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_throw, "RB", "Input", "On-screen THROW button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_tag, "LB", "Input", "On-screen TAG button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_flip, "LT", "Input", "On-screen FLIP (flip stance) button sends this Xbox input");
+REXCVAR_DEFINE_STRING(touch_map_xray, "LT+RT", "Input", "On-screen X-RAY button sends this Xbox input");
 
 namespace rex::input::touch {
 
@@ -130,6 +145,14 @@ const char* KindName(ControlKind k) {
 }
 
 bool Slides(ControlKind k) { return k == ControlKind::kButton; }
+
+// android-port (vc10): touch_controls_movement.
+bool MovementShows(ControlKind k) {
+  const std::string& m = REXCVAR_GET(touch_controls_movement);
+  if (k == ControlKind::kFloatStick) return m != "dpad";
+  if (k == ControlKind::kDpad) return m == "dpad" || m == "both";
+  return true;
+}
 bool IsStick(ControlKind k) { return k == ControlKind::kFloatStick || k == ControlKind::kDpad; }
 
 geometry::StickParams StickParamsNow() {
@@ -180,26 +203,67 @@ std::vector<TouchControls::Control> TouchControls::DefaultLayout() {
   stick.nr = 140 * k;  // base radius: full deflection 140 px from where the thumb landed
   stick.zone = 0.45f;  // any finger landing on the left 45 % of the screen (not on a button) is the stick
   constexpr HAnchor R = HAnchor::kRight, C = HAnchor::kCenter;
+  // android-port (vc10): the fixed 8-way d-pad (touch_controls_movement = dpad / both): big, bottom left, a finger on it
+  // keeps it while sliding between directions (no lift between down and down-forward).
+  Control dpad;
+  dpad.kind = ControlKind::kDpad;
+  dpad.side = HAnchor::kLeft;
+  dpad.bottom = true;
+  dpad.nx = 270 * k;
+  dpad.ny = 270 * k;
+  dpad.nr = 175 * k;
+  dpad.label = "D-pad";
+  // A fighting button: its role (the MK9 action, drawn small) and the Xbox input its touch_map_* cvar names (drawn
+  // big). A value that does not parse keeps MK9's default.
+  auto fight = [&](const char* role, const std::string& mapped, const char* fallback, uint32_t accent, HAnchor side,
+                   bool bottom, float x, float y, float r) {
+    uint16_t buttons = 0;
+    uint8_t triggers = 0;
+    int8_t forward = 0;
+    std::string label = mapped;
+    if (!ParseCombo(mapped, buttons, triggers, forward) || (buttons == 0 && triggers == 0)) {
+      label = fallback;
+      ParseCombo(fallback, buttons, triggers, forward);
+    }
+    std::transform(label.begin(), label.end(), label.begin(), [](unsigned char ch) { return char(std::toupper(ch)); });
+    Control c = button("", role, accent, buttons, triggers, side, bottom, x, y, r);
+    c.label = label;
+    return c;
+  };
   return {
       stick,
+      dpad,
       // Face buttons: the Xbox diamond, 168 px wide, 135 px from the diamond centre (23 px gaps), bottom right.
       // MK9 (360 default): X Front Punch, Y Back Punch, A Front Kick, B Back Kick.
-      button("Y", "BP", 0xF2C230, X_INPUT_GAMEPAD_Y, 0, R, true, 259, 394, 84),
-      button("X", "FP", 0x3C8DE6, X_INPUT_GAMEPAD_X, 0, R, true, 394, 259, 84),
-      button("B", "BK", 0xE5483F, X_INPUT_GAMEPAD_B, 0, R, true, 124, 259, 84),
-      button("A", "FK", 0x5DC21E, X_INPUT_GAMEPAD_A, 0, R, true, 259, 124, 84),
-      // Block: big, left of the diamond, low.
-      button("RT", "BLOCK", 0, 0, kRT, R, true, 610, 150, 100),
-      // Shoulders: smaller, above.
-      button("LT", "ENH", 0, 0, kLT, R, true, 640, 380, 62),
-      button("LB", "THROW", 0, X_INPUT_GAMEPAD_LEFT_SHOULDER, 0, R, true, 440, 520, 62),
-      button("RB", "FLIP", 0, X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0, R, true, 100, 540, 62),
-      // Both triggers in one tap (MK9's X-ray input on the 360 pad, with a full meter).
-      button("LT+RT", "X-RAY", 0, 0, kLT | kRT, R, true, 270, 650, 50),
+      fight("BP", REXCVAR_GET(touch_map_bp), "Y", 0xF2C230, R, true, 259, 394, 84),
+      fight("FP", REXCVAR_GET(touch_map_fp), "X", 0x3C8DE6, R, true, 394, 259, 84),
+      fight("BK", REXCVAR_GET(touch_map_bk), "B", 0xE5483F, R, true, 124, 259, 84),
+      fight("FK", REXCVAR_GET(touch_map_fk), "A", 0x5DC21E, R, true, 259, 124, 84),
+      // Block (RT): big, left of the diamond, low. Enhanced specials = the special's last button + Block, so Block
+      // sits next to the diamond for a two-thumb (or slide) press.
+      fight("BLOCK", REXCVAR_GET(touch_map_block), "RT", 0, R, true, 610, 150, 100),
+      // vc10: MK9's 360 default is RB Throw, LB Tag, LT Flip Stance (vc7-vc9 had LB labelled THROW, RB FLIP and LT
+      // ENH: Throw sent Tag). Throw keeps the place the THROW button had.
+      fight("THROW", REXCVAR_GET(touch_map_throw), "RB", 0, R, true, 440, 520, 62),
+      fight("FLIP", REXCVAR_GET(touch_map_flip), "LT", 0, R, true, 640, 380, 62),
+      fight("TAG", REXCVAR_GET(touch_map_tag), "LB", 0, R, true, 100, 540, 62),
+      // Both triggers in one tap (MK9's X-ray input on the 360 pad: Flip Stance + Block, with a full meter).
+      fight("X-RAY", REXCVAR_GET(touch_map_xray), "LT+RT", 0, R, true, 270, 650, 50),
       // Menu buttons, small, top centre.
       button("Back", "", 0, X_INPUT_GAMEPAD_BACK, 0, C, false, -95, 62, 46),
       button("Start", "", 0, X_INPUT_GAMEPAD_START, 0, C, false, 95, 62, 46),
   };
+}
+
+// android-port (vc10): the built-in layout again, with the cvars as they are now (mk9.toml is read after the pad
+// object is first made). A loaded touch_layout.toml replaces it afterwards.
+void TouchControls::ResetToDefaultLayout() {
+  std::vector<Control> fresh = DefaultLayout();
+  std::lock_guard lock(mutex_);
+  controls_ = std::move(fresh);
+  ClearFingersLocked();
+  playing_.clear();
+  if (width_ > 0 && height_ > 0) RecomputeLocked();
 }
 
 void TouchControls::SetPressFeedback(std::function<void()> feedback) {
@@ -261,10 +325,10 @@ int TouchControls::ButtonAt(float x, float y) const {
   float best_d = 0;
   for (size_t i = 0; i < controls_.size(); ++i) {
     const auto& c = controls_[i];
-    if (c.kind == ControlKind::kFloatStick || c.r <= 0) continue;
+    if (c.kind == ControlKind::kFloatStick || c.r <= 0 || !MovementShows(c.kind)) continue;
     const float dx = x - c.x, dy = y - c.y;
     const float d = std::sqrt(dx * dx + dy * dy) / c.r;
-    const float reach = c.kind == ControlKind::kStick ? 1.6f : 1.2f;
+    const float reach = (c.kind == ControlKind::kStick || c.kind == ControlKind::kDpad) ? 1.6f : 1.2f;
     if (d <= reach && (best < 0 || d < best_d)) {
       best = int(i);
       best_d = d;
@@ -278,7 +342,7 @@ int TouchControls::HitTest(float x, float y) const {
   if (button >= 0) return button;
   for (size_t i = 0; i < controls_.size(); ++i) {
     const auto& c = controls_[i];
-    if (c.kind == ControlKind::kFloatStick && x <= c.zone_right) return int(i);
+    if (c.kind == ControlKind::kFloatStick && x <= c.zone_right && MovementShows(c.kind)) return int(i);
   }
   return -1;
 }
@@ -455,7 +519,12 @@ X_INPUT_GAMEPAD TouchControls::Snapshot() {
         }
         break;
       case ControlKind::kDpad:
-        if (f.sector >= 0) buttons |= geometry::kSectorDpad[f.sector];
+        // vc10: as the floating stick, the d-pad AND the left stick, so menus and fights read one direction.
+        if (f.sector >= 0) {
+          buttons |= geometry::kSectorDpad[f.sector];
+          lx = float(geometry::kSectorX[f.sector]);
+          ly = float(geometry::kSectorY[f.sector]);
+        }
         break;
       case ControlKind::kStick: {
         float dx = (f.x - c.x) / c.r, dy = (f.y - c.y) / c.r;
@@ -509,6 +578,7 @@ void TouchControls::DrawItems(DrawList& out) {
   const float safe_l = inset_l_, safe_r = width_ - inset_r_, safe_t = inset_t_, safe_b = height_ - inset_b_;
   for (size_t i = 0; i < controls_.size() && out.count < out.items.size(); ++i) {
     const Control& c = controls_[i];
+    if (!MovementShows(c.kind)) continue;  // vc10: touch_controls_movement
     DrawItem d{c.kind, c.label.c_str(), c.sublabel.c_str(), c.accent, c.x, c.y, c.r, c.x, c.y, false, false, 0};
     if (c.kind == ControlKind::kFlip) d.label = facing_ > 0 ? "P1>" : "<P1";
     bool any = false;

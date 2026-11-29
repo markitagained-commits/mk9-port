@@ -36,6 +36,12 @@ void RegisterRenderThread();
 
 // One line into perf.txt (and the game log at warn), printf style. Any thread; not from a signal handler.
 void Event(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// android-port (tester vc10): the game's own Xbox pad bindings (Config/Coalesced.ini, every line naming an XboxTypeS_
+// key) as perf.txt events, so the touch pad's mapping can be checked against the game itself. Reads only; tester only.
+void LogGameInputBindings(const char *game_root);
+// android-port (tester vc10): one draw with this pixel shader (Renut's shader cache hash and SPIR-V size): the window's
+// most-drawn pixel shaders go into perf.txt (draws a frame, and draws x SPIR-V size as a rough cost rank). Render thread.
+void CountPixelShaderDraw(uint64_t hash, uint32_t spirv_bytes);
 
 // Cutscene frames decoded by FFmpeg and the time it took (mk9_movie.cpp).
 void CountMovie(uint32_t frames, uint64_t decode_ns);

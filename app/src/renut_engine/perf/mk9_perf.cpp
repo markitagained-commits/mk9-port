@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <dlfcn.h>
@@ -390,6 +391,8 @@ const char *Verdict(double frame_ms, double game_ms, double render_ms, double gp
 
 // ---- The 5 s window ----------------------------------------------------------------------------------------------
 
+std::string TopPixelShaders(double frames);  // android-port (vc10), below
+
 void WriteWindow(double seconds) {
   State &s = S();
   Acc a;
@@ -483,6 +486,16 @@ void WriteWindow(double seconds) {
            c[pp::kRenderPasses] / rf, c[pp::kLoadOpsLoad] / rf, c[pp::kLoadOpsClear] / rf, c[pp::kLoadOpsDontCare] / rf,
            c[pp::kStoreOpsStore] / rf, c[pp::kClearsFolded] / rf, c[pp::kPassBreaksAvoided] / rf,
            c[pp::kDescriptorSetBindsSkipped] / rf);
+  // android-port (tester vc10): why each pass ended, and the loads / stores the tracking removed.
+  o += Fmt("  pass breaks  : %.1f a frame = other framebuffer %.1f, barrier %.1f, copy/resolve %.1f, clear-only %.1f, "
+           "other %.1f (of the framebuffer ones, same attachments %.1f); loads skipped (contents undefined) %.1f, depth "
+           "stores dropped %.1f a frame, depth store mispredicts %llu (window)\n",
+           (c[pp::kPassBreakFramebuffer] + c[pp::kPassBreakBarrier] + c[pp::kPassBreakCopy] + c[pp::kPassBreakClearOnly] +
+            c[pp::kPassBreakOther]) / rf,
+           c[pp::kPassBreakFramebuffer] / rf, c[pp::kPassBreakBarrier] / rf, c[pp::kPassBreakCopy] / rf,
+           c[pp::kPassBreakClearOnly] / rf, c[pp::kPassBreakOther] / rf, c[pp::kPassBreakSameTargets] / rf,
+           c[pp::kLoadsSkippedInvalid] / rf, c[pp::kStoresSkippedDepth] / rf,
+           (unsigned long long)c[pp::kDepthStoreMispredicts]);
   o += Fmt("  decode pool  : %llu BC decode slices on worker threads, deepest queue %llu (window)\n",
            (unsigned long long)c[pp::kDecodeJobs], (unsigned long long)c[pp::kDecodeQueueMax]);
   o += Fmt("  textures     : %llu uploads (%.1f a frame); CPU untile/convert %.2f MB in %.1f ms; of it BC decoded on the "
@@ -494,6 +507,13 @@ void WriteWindow(double seconds) {
            (unsigned long long)c[pp::kPipelinesCreated], c[pp::kPipelineCreateNs] / 1e6,
            c[pp::kPipelineCreateMaxNs] / 1e6, c[pp::kPipelineLookups] / rf, (unsigned long long)c[pp::kPipelineMisses],
            pp::g_gauges[pp::kPipelineCacheLoadedBytes].load() / 1048576.0);
+  // android-port (tester vc10): what the driver said about each creation, the cache file now, the list prebuild.
+  o += Fmt("  pipe cache   : driver cache hits %llu, misses %llu, no feedback %llu (window); file %.1f MB now; list %lld "
+           "records at start, %llu queued / %llu built ahead (window)\n",
+           (unsigned long long)c[pp::kPipelineCacheHits], (unsigned long long)c[pp::kPipelineCacheMisses],
+           (unsigned long long)c[pp::kPipelineCacheUnknown], pp::g_gauges[pp::kPipelineCacheSavedBytes].load() / 1048576.0,
+           (long long)pp::g_gauges[pp::kPipelineListRecords].load(), (unsigned long long)c[pp::kPrebuildQueued],
+           (unsigned long long)c[pp::kPrebuildBuilt]);
   if (c[pp::kMovieFrames] || c[pp::kMovieUploads])
     o += Fmt("  movies       : %llu frames decoded (FFmpeg) in %.1f ms, %llu uploaded to their texture\n",
              (unsigned long long)c[pp::kMovieFrames], c[pp::kMovieDecodeNs] / 1e6,
@@ -501,6 +521,7 @@ void WriteWindow(double seconds) {
   o += Fmt("  memory       : RSS %lld MB; GPU buffers %.0f MB (%lld), images %.0f MB (%lld)\n", (long long)(rss / 1024),
            buf_b / 1048576.0, (long long)pp::g_gauges[pp::kGpuBuffers].load(), img_b / 1048576.0,
            (long long)pp::g_gauges[pp::kGpuImages].load());
+  o += TopPixelShaders(rf);  // android-port (vc10)
   o += "  cpu          : " + CpuLine() + "\n";
   {
     std::lock_guard lock(s.write_mutex);
@@ -730,10 +751,15 @@ void OnGameFrame() {
   }
   const uint64_t now = pp::NowNs();
   const uint64_t cpu = ThreadCpuNs();
+  // android-port (vc10): Swap comes from more than one thread over a run (the "first game frame (Swap) on tid" events);
+  // the CPU time is a per-thread clock, so a frame from another thread than the last one subtracted another thread's
+  // clock (vc9's 118248359446 ms). The previous reading is now kept per thread.
+  static thread_local uint64_t last_cpu_this_thread = 0;
+  const uint64_t cpu_ns = (last_cpu_this_thread && cpu >= last_cpu_this_thread) ? cpu - last_cpu_this_thread : 0;
+  last_cpu_this_thread = cpu;
   std::lock_guard lock(s.mutex);
   if (s.last_game_ns) {
     const double ms = (now - s.last_game_ns) / 1e6;
-    const uint64_t cpu_ns = cpu - s.last_game_cpu;
     for (Acc *a : {&s.win, &s.live}) {
       ++a->game_frames;
       a->game_cpu_ns += cpu_ns;
@@ -795,6 +821,88 @@ void Event(const char *format, ...) {
   std::lock_guard lock(s.mutex);
   if (s.events.size() < 4096) s.events.push_back(std::move(line));
 }
+
+void LogGameInputBindings(const char *game_root) {
+  if (!Enabled() || !game_root || !*game_root) return;
+  std::string path = std::string(game_root) + "/Config/Coalesced.ini";
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) {
+    path = std::string(game_root) + "/config/coalesced.ini";
+    f = std::fopen(path.c_str(), "rb");
+  }
+  if (!f) {
+    Event("input bindings: Config/Coalesced.ini not found under %s", game_root);
+    return;
+  }
+  std::string data;
+  char buf[65536];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0 && data.size() < (8u << 20)) data.append(buf, n);
+  std::fclose(f);
+  // UTF-16 text (either byte order) read as bytes: drop the zero bytes.
+  size_t zeros = 0;
+  for (char c : data) zeros += c == 0;
+  if (zeros > data.size() / 4) data.erase(std::remove(data.begin(), data.end(), '\0'), data.end());
+  std::vector<std::string> seen;
+  size_t at = 0;
+  while ((at = data.find("XboxTypeS_", at)) != std::string::npos && seen.size() < 80) {
+    size_t b = data.rfind('\n', at);
+    b = b == std::string::npos ? 0 : b + 1;
+    size_t e = data.find_first_of("\r\n", at);
+    if (e == std::string::npos) e = data.size();
+    std::string line = data.substr(b, std::min<size_t>(e - b, 300));
+    for (char &c : line)
+      if ((unsigned char)c < 32) c = ' ';
+    if (std::find(seen.begin(), seen.end(), line) == seen.end()) {
+      seen.push_back(line);
+      Event("input binding: %s", line.c_str());
+    }
+    at = e;
+  }
+  Event("input bindings: %zu lines naming XboxTypeS_ keys in %s (%zu bytes)", seen.size(), path.c_str(), data.size());
+}
+
+namespace {
+struct ShaderDraws {
+  std::mutex mutex;
+  std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> draws;  // hash -> (draws, SPIR-V bytes)
+};
+ShaderDraws &PsDraws() {
+  static ShaderDraws d;
+  return d;
+}
+}  // namespace
+
+void CountPixelShaderDraw(uint64_t hash, uint32_t spirv_bytes) {
+  if (!pp::On()) return;
+  ShaderDraws &d = PsDraws();
+  std::lock_guard lock(d.mutex);
+  auto &e = d.draws[hash];
+  ++e.first;
+  e.second = spirv_bytes;
+}
+
+namespace {
+// The window's top pixel shaders (and the table emptied), for WriteWindow.
+std::string TopPixelShaders(double frames) {
+  std::vector<std::pair<uint64_t, std::pair<uint64_t, uint32_t>>> v;
+  {
+    ShaderDraws &d = PsDraws();
+    std::lock_guard lock(d.mutex);
+    v.assign(d.draws.begin(), d.draws.end());
+    d.draws.clear();
+  }
+  if (v.empty() || frames <= 0) return std::string();
+  std::sort(v.begin(), v.end(), [](const auto &x, const auto &y) {
+    return x.second.first * uint64_t(x.second.second) > y.second.first * uint64_t(y.second.second);
+  });
+  std::string o = Fmt("  pixel shaders: %zu distinct; top by draws x SPIR-V size:", v.size());
+  for (size_t i = 0; i < v.size() && i < 8; ++i)
+    o += Fmt(" %016llx %.1f/frame %u KB;", (unsigned long long)v[i].first, v[i].second.first / frames,
+             v[i].second.second >> 10);
+  return o + "\n";
+}
+}  // namespace
 
 bool Running() { return g_running.load(std::memory_order_acquire); }
 

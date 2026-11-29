@@ -54,6 +54,23 @@ std::atomic<int> g_movies_open{0};
 inline bool MoviesOpen() { return g_movies_open.load(std::memory_order_relaxed) > 0; }
 uint64_t g_movie_logged_upload = 0, g_movie_logged_draw = 0;  // movie generation logged (render thread)
 std::atomic<uint64_t> g_movie_generation{0};
+// android-port (vc10): the guest buffer the FFmpeg decoder last wrote a frame to (mk9_movie.cpp GetOutput), and the
+// distinct textures bound while the current movie plays that were already described in perf.txt.
+std::atomic<uint32_t> g_movie_buffer_va{0}, g_movie_buffer_bytes{0};
+uint64_t g_movie_described_generation = 0;
+std::vector<u32> g_movie_described;
+// Physical address of a guest address in the GPU-visible ranges (0xA0000000 up), 0 for the virtual heaps.
+inline u32 MoviePhysical(u32 va) {
+  if (va < 0xA0000000u)
+    return 0;
+  return (va & 0x1FFFFFFFu) + (va >= 0xE0000000u ? 0x1000u : 0u);
+}
+// The texture's first byte lies in the buffer the decoder writes (only the CPU writes there).
+inline bool InMovieBuffer(u32 physical_base) {
+  const u32 b = MoviePhysical(g_movie_buffer_va.load(std::memory_order_relaxed));
+  const u32 n = g_movie_buffer_bytes.load(std::memory_order_relaxed);
+  return b && physical_base >= b && physical_base < b + n;
+}
 
 
 namespace {
@@ -1032,6 +1049,29 @@ void NoteMovieUpload(HostTexture &t, u32 va, bool tiled) {
     mk9_perf_event_c(line);
   }
 }
+// android-port (vc10): one perf.txt line per distinct texture bound while a movie plays (16 a movie at most): which path
+// Renut takes for it decides whether the decoder's new frames can reach it.
+void DescribeMovieBind(u32 va, const TextureFetch &fetch, const char *path, const HostTexture *t) {
+  const uint64_t gen = g_movie_generation.load(std::memory_order_relaxed);
+  if (g_movie_described_generation != gen) {
+    g_movie_described_generation = gen;
+    g_movie_described.clear();
+  }
+  if (g_movie_described.size() >= 16 || !&mk9_perf_event_c ||
+      std::find(g_movie_described.begin(), g_movie_described.end(), va) != g_movie_described.end())
+    return;
+  g_movie_described.push_back(va);
+  const u32 base = fetch.BasePage() << 12;
+  char line[320];
+  std::snprintf(line, sizeof(line),
+                "movie: draw binds texture %08X: %s, base %08X%s, format %u, %s, %ux%u, frame %llu%s%s%s",
+                va, path, base, InMovieBuffer(base) ? " (inside the decoder's output buffer)" : "",
+                u32(fetch.Format()), fetch.Tiled() ? "tiled" : "linear", t ? t->width : 0u, t ? t->height : 0u,
+                (unsigned long long)g_frame, t && t->gpu_written ? ", GPU-written" : "",
+                t && t->lock_driven ? ", lock-driven" : "", t && t->dynamic ? ", dynamic" : "");
+  mk9_perf_event_c(line);
+}
+
 void NoteMovieDraw(HostTexture &t, u32 va) {
   const uint64_t gen = g_movie_generation.load(std::memory_order_relaxed);
   if (g_movie_logged_draw != gen && &mk9_perf_event_c) {
@@ -1070,6 +1110,16 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   };
   const bool verify_due = g_frame - t.verified_frame >= kLinearVerifyFrames;
   // banjo-nx (2026-10-19, render-thread proposal 1): every hash through CheckedHash (the cards).
+  if (MoviesOpen() && t.uploaded) {
+    // android-port (vc10): while a movie plays, no lock-driven or dynamic shortcut: a lock-driven texture (one the
+    // player cleared through Lock / Unlock when it made it) was only re-hashed every kLinearVerifyFrames, and the
+    // dynamic path re-uploaded without telling the profiler. Every check hashes every byte; a change uploads.
+    const uint64_t hash = CheckedHash(fetch, t, false);
+    if (hash != t.content_hash)
+      upload(hash);
+    t.unlocked = false;
+    return;
+  }
   if (!t.uploaded) {
     upload(CheckedHash(fetch, t, false));
     t.verified_frame = g_frame;
@@ -1363,7 +1413,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   const u32 swizzle = fetch.Swizzle();
-  if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
+  // android-port (vc10): memory the movie decoder writes is the CPU's: never a resolve's stale copy of it.
+  const bool movie_cpu_memory = MoviesOpen() && InMovieBuffer(fetch.BasePage() << 12);
+  HostTexture *resolved_alias = movie_cpu_memory ? nullptr : ResolvedAlias(texture_va, fetch, desc);
+  if (MoviesOpen() && resolved_alias)
+    DescribeMovieBind(texture_va, fetch, "a resolve's texture (GPU copy, guest memory not read)", resolved_alias);
+  if (HostTexture *resolved = resolved_alias) {
     resolved->used_frame = g_frame;
     if (resolved->words)
       banjo::renut_gpu::CountDepthFloatSampled();  // banjo-nx (2026-10-18): a depth resolve's float target sampled
@@ -1390,6 +1445,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // A resolve destination sampled through a fetch constant that differs from
   // its header only in fields that leave the data alone (the mip range, say)
   // keeps what the resolve wrote.
+  if (slot && movie_cpu_memory && slot->gpu_written) {
+    Retire(*slot);  // android-port (vc10): see movie_cpu_memory
+    slot.reset();
+  }
   if (slot && std::memcmp(slot->desc, desc, sizeof(desc)) != 0 &&
       !(slot->gpu_written && SameData(slot->desc, desc))) {
     // banjo-nx (2026-10-18, the one-frame colour flashes): a texture only the GPU has the content of, thrown away for a
@@ -1504,8 +1563,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                 depth_source->guest_va);
     }
     CopyDepthWords(t, *depth_source);
-  } else if (!t.gpu_written && t.checked_frame != g_frame) {
+  } else if (!t.gpu_written && (t.checked_frame != g_frame || MoviesOpen())) {
+    // android-port (vc10): while a movie plays, every bind checks (the player may write the next frame between two
+    // draws of one game frame).
     t.checked_frame = g_frame;
+    if (MoviesOpen())
+      DescribeMovieBind(texture_va, fetch, fetch.Tiled() ? "made from guest memory (tiled check)" : "made from guest memory (linear check)", &t);
     if (!fetch.Tiled()) {
       RefreshLinearLocked(t, fetch);
     } else {
@@ -1532,6 +1595,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                   g_frame, texture_va, t.width, t.height, u32(fetch.Format()), fetch.Tiled() ? ", tiled" : "");
     }
   }
+  if (MoviesOpen() && t.gpu_written)
+    DescribeMovieBind(texture_va, fetch, "a GPU-written texture (guest memory not read)", &t);  // android-port (vc10)
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
   if (t.words)
     banjo::renut_gpu::CountDepthFloatSampled();  // banjo-nx (2026-10-18): a depth resolve's float target sampled
@@ -2040,6 +2105,10 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
 extern "C" void mk9_renut_movie_open() {
   ::renut::gpu::g_movie_generation.fetch_add(1, std::memory_order_relaxed);
   ::renut::gpu::g_movies_open.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" void mk9_renut_movie_frame(uint32_t guest_va, uint32_t bytes) {
+  ::renut::gpu::g_movie_buffer_bytes.store(bytes, std::memory_order_relaxed);
+  ::renut::gpu::g_movie_buffer_va.store(guest_va, std::memory_order_relaxed);
 }
 extern "C" void mk9_renut_movie_close() {
   if (::renut::gpu::g_movies_open.fetch_sub(1, std::memory_order_relaxed) <= 0)

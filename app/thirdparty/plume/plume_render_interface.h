@@ -56,6 +56,8 @@ namespace plume {
     // such as NVK turn the maximal masks into cache flushes and invalidations on every barrier.
     // Off by default; can be switched at any time.
     void SetVulkanPreciseBarriers(bool enabled);
+    // android-port (tester vc10): learned depth/stencil STORE_OP_DONT_CARE (VulkanTexture's depth store learning).
+    void SetVulkanDepthStoreSkip(bool enabled);
 
     // banjo-nx (2026-10-17): graphics pipelines created from now on get VK_EXT_pipeline_robustness with buffer and
     // image robustness disabled (vertex input as the device has it), where the device has the extension: the device

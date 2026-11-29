@@ -884,6 +884,8 @@ void PrebuildWorker() {
     const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
     lock.unlock();
     std::unique_ptr<plume::RenderPipeline> pipeline = shaders ? Build(job.key, inputs) : nullptr;
+    if (pipeline)
+      plume::perf::Add(plume::perf::kPrebuildBuilt);  // android-port (vc10)
     lock.lock();
     job.pipeline = std::move(pipeline);
     job.stage = Job::Stage::Done;
@@ -909,8 +911,10 @@ void QueueOrWait(Job &job) {
       g_prebuild.waiting[entry].push_back(&job);
     }
   }
-  if (job.shaders_missing == 0)
+  if (job.shaders_missing == 0) {
     g_prebuild.queue.push_back(&job);
+    plume::perf::Add(plume::perf::kPrebuildQueued);  // android-port (vc10)
+  }
 }
 
 // banjo-nx: the prebuild workers, started once (by the list at the start, or by the first specialised pipeline).
@@ -1412,6 +1416,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 
 void StartPipelinePrebuild() {
   std::vector<std::unique_ptr<Job>> jobs = LoadList();
+  plume::perf::AddGauge(plume::perf::kPipelineListRecords, int64_t(jobs.size()));  // android-port (vc10)
   if (jobs.empty())
     return;
   std::lock_guard lock(g_prebuild.mutex);
@@ -1445,6 +1450,7 @@ void PipelineShaderLoaded(const ShaderCacheEntry *entry) {
     // A job the render thread claimed meanwhile is done with.
     if (--job->shaders_missing == 0 && job->stage == Job::Stage::Pending) {
       g_prebuild.queue.push_back(job);
+      plume::perf::Add(plume::perf::kPrebuildQueued);  // android-port (vc10)
       queued = true;
     }
   }

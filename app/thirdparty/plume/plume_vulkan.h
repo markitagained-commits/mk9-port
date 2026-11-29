@@ -105,6 +105,18 @@ namespace plume {
         // render pass that has this texture as an attachment starts it with LOAD_OP_CLEAR (colour, to 0) or
         // LOAD_OP_DONT_CARE (depth/stencil) instead of reading it from memory. Cleared when that pass begins.
         mutable bool contentsDiscarded = false;
+        // android-port (tester vc10): tile traffic tracking (render thread only).
+        //  contentsValid: something wrote the image (a pass stored it, a copy / resolve / clear landed): a LOAD of an
+        //    image never written reads nothing worth reading, so it starts with CLEAR / DONT_CARE instead.
+        //  depth store learning: whether a depth/stencil attachment's stored contents are ever used. After a pass
+        //    stores it, its next use either reads them (a LOAD, a sample, a copy: 'needed') or overwrites them (a
+        //    full clear, a discard: 'wasted'). After kDepthStoreEvidence wasted stores in a row, its passes end with
+        //    STORE_OP_DONT_CARE; the first use that would have read them turns that off for good (depthStoreNeeded).
+        mutable bool contentsValid = true;
+        mutable bool depthStoreSkipped = false;   // the last pass that wrote it did not store it
+        mutable bool depthStoreAwaiting = false;  // stored, next use not seen yet
+        mutable bool depthStoreNeeded = false;    // a use read stored contents while skipping: never skip again
+        mutable uint16_t depthStoreWasted = 0;    // wasted stores in a row
         bool ownership = false;
         RenderTextureDesc desc;
 
@@ -434,7 +446,11 @@ namespace plume {
         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
         void checkActiveRenderPass();
         void resetStateCache();
-        void endActiveRenderPass();
+        // android-port (tester vc10): why the pass ends (the profiler's pass breaks).
+        enum class PassBreak : uint8_t { Other, Framebuffer, Barrier, Copy };
+        void endActiveRenderPass(PassBreak reason = PassBreak::Other);
+        bool passDrew = false;           // the active pass recorded a draw
+        bool passDepthStoreSkip = false; // the active pass ends its depth/stencil with DONT_CARE
         void setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex);
     };
 
@@ -503,14 +519,14 @@ namespace plume {
         uint64_t pipelineCacheKey = 0;
         size_t pipelineCacheSavedSize = 0;
         std::mutex pipelineCacheSaveMutex;
-#   if defined(__SWITCH__)
         // SwitchPipelineCacheSaveOnMiss: creations that did not hit the cache (or could not tell), and that count
         // when the file was last written.
         std::atomic<uint64_t> pipelineCacheMisses{ 0 };
         uint64_t pipelineCacheSavedMisses = 0;
         bool pipelineCreationFeedback = false;
         void notePipelineCreation(VkResult result, const VkPipelineCreationFeedback &feedback, bool reported);
-#   endif
+        uint32_t timestampValidBits = 64;  // android-port (vc10): of the direct queue's family
+        std::string pipelineCacheLoadNote;  // android-port (vc10): what the load found (profiler event)
         bool pipelineRobustness = false;  // banjo-nx: VK_EXT_pipeline_robustness (SetVulkanPipelineRobustnessOff)
         VmaAllocator allocator = VK_NULL_HANDLE;
         uint32_t queueFamilyIndices[3] = {};

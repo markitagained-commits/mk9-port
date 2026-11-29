@@ -44,7 +44,22 @@ extern "C" {
 // TODO:
 // - Fix resource pools.
 
+// android-port (vc10): the app's profiler event line (mk9_perf.cpp), when linked in.
+#if defined(__ANDROID__)
+extern "C" void mk9_perf_event_c(const char *line) __attribute__((weak));
+#endif
+
 namespace plume {
+    static void PlumePerfEvent(const char *line) {
+#if defined(__ANDROID__)
+        if (mk9_perf_event_c != nullptr) {
+            mk9_perf_event_c(line);
+        }
+#else
+        (void)line;
+#endif
+    }
+
     // android-port (2026-11-28): with vsync on, MAILBOX instead of FIFO where the surface offers it (lower latency: the
     // newest finished frame is shown at the next refresh, nothing queues). Read at setVsyncEnabled; the app sets it.
     std::atomic<bool> VulkanSwapChainPreferMailbox{false};
@@ -57,6 +72,38 @@ namespace plume {
 
     void SetVulkanPreciseBarriers(bool enabled) {
         PreciseBarriers.store(enabled, std::memory_order_relaxed);
+    }
+
+    // android-port (tester vc10): VulkanTexture's depth store learning (plume_vulkan.h).
+    static std::atomic<bool> DepthStoreSkip{ false };
+    static constexpr uint16_t kDepthStoreEvidence = 120;
+
+    void SetVulkanDepthStoreSkip(bool enabled) {
+        DepthStoreSkip.store(enabled, std::memory_order_relaxed);
+    }
+
+    static bool isDepthTexture(const VulkanTexture *t) {
+        return (t != nullptr) && ((t->desc.flags & RenderTextureFlag::DEPTH_TARGET) != 0);
+    }
+
+    // The stored contents were overwritten without being read (a full clear or DONT_CARE load, a discard).
+    static void noteDepthOverwritten(const VulkanTexture *t) {
+        if (t->depthStoreAwaiting && (t->depthStoreWasted < 0xFFFF)) {
+            t->depthStoreWasted++;
+        }
+        t->depthStoreAwaiting = false;
+        t->depthStoreSkipped = false;
+    }
+
+    // The stored contents are read (a LOAD, a sample, a copy). A skipped store here was a wrong guess: never again.
+    static void noteDepthRead(const VulkanTexture *t) {
+        if (t->depthStoreSkipped) {
+            t->depthStoreNeeded = true;
+            perf::Add(perf::kDepthStoreMispredicts);
+        }
+        t->depthStoreAwaiting = false;
+        t->depthStoreSkipped = false;
+        t->depthStoreWasted = 0;
     }
 
     static std::atomic<bool> PipelineRobustnessOff{ false };  // banjo-nx
@@ -224,6 +271,16 @@ namespace plume {
     }
 #endif
 
+    // android-port (vc10): the creation feedback is asked for on the Switch when saves only follow misses, elsewhere
+    // always (the profiler's hit / miss counts; the struct is output only).
+    static bool PipelineFeedbackWanted() {
+#   if defined(__SWITCH__)
+        return SwitchPipelineCacheSaveOnMiss.load(std::memory_order_acquire);
+#   else
+        return true;
+#   endif
+    }
+
     struct PipelineCacheFileHeader {
         char magic[4];
         uint32_t version;
@@ -233,6 +290,9 @@ namespace plume {
 
     static constexpr char PipelineCacheMagic[4] = { 'P', 'L', 'P', 'C' };
     static constexpr uint32_t PipelineCacheVersion = 1;
+    // android-port (vc10): the build tag is out of the key (see createPipelineCache), so a file can carry stale entries
+    // of shaders no build has any more; past this size it starts over.
+    static constexpr uint64_t PipelineCacheMaxBytes = 192ULL << 20;
 
     static uint64_t fnv1a64(uint64_t hash, const void *data, size_t size) {
         const uint8_t *bytes = static_cast<const uint8_t *>(data);
@@ -362,10 +422,9 @@ namespace plume {
         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
 #   endif
         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
-#   if defined(__SWITCH__)
-        // SwitchPipelineCacheSaveOnMiss: whether a pipeline creation hit the pipeline cache.
+        // SwitchPipelineCacheSaveOnMiss: whether a pipeline creation hit the pipeline cache. android-port (vc10): also
+        // on Android, for the profiler's pipeline cache hit / miss counts (output only, no effect on the pipeline).
         VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
-#   endif
         // Vulkan spec requires this to be enabled if supported by the driver.
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
     };
@@ -1730,12 +1789,12 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
-#   if defined(__SWITCH__)
+#   if 1  // android-port (vc10): every platform (was __SWITCH__ only)
         // SwitchPipelineCacheSaveOnMiss: see the graphics pipelines.
         VkPipelineCreationFeedback creationFeedback = {};
         VkPipelineCreationFeedback stageFeedback = {};
         VkPipelineCreationFeedbackCreateInfo feedbackInfo = {};
-        const bool countMisses = SwitchPipelineCacheSaveOnMiss.load(std::memory_order_acquire) && (device->pipelineCache != VK_NULL_HANDLE);
+        const bool countMisses = PipelineFeedbackWanted() && (device->pipelineCache != VK_NULL_HANDLE);
         const bool feedback = countMisses && device->pipelineCreationFeedback && (pipelineInfo.pNext == nullptr);
         if (feedback) {
             feedbackInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
@@ -1754,11 +1813,9 @@ namespace plume {
             perf::Add(perf::kPipelineCreateNs, perfNs);
             perf::Max(perf::kPipelineCreateMaxNs, perfNs);
         }
-#   if defined(__SWITCH__)
         if (countMisses) {
             device->notePipelineCreation(res, creationFeedback, feedback);
         }
-#   endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
             return;
@@ -2023,12 +2080,12 @@ namespace plume {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
-#   if defined(__SWITCH__)
+#   if 1  // android-port (vc10): every platform (was __SWITCH__ only)
         // SwitchPipelineCacheSaveOnMiss: the creation reports whether it hit the cache (output only).
         VkPipelineCreationFeedback creationFeedback = {};
         VkPipelineCreationFeedback stageFeedbacks[8] = {};
         VkPipelineCreationFeedbackCreateInfo feedbackInfo = {};
-        const bool countMisses = SwitchPipelineCacheSaveOnMiss.load(std::memory_order_acquire) && (device->pipelineCache != VK_NULL_HANDLE);
+        const bool countMisses = PipelineFeedbackWanted() && (device->pipelineCache != VK_NULL_HANDLE);
         const bool feedback = countMisses && device->pipelineCreationFeedback && (pipelineInfo.stageCount <= std::size(stageFeedbacks)) && (pipelineInfo.pNext == nullptr);
         if (feedback) {
             feedbackInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
@@ -2060,11 +2117,9 @@ namespace plume {
             perf::Add(perf::kPipelineCreateNs, perfNs);
             perf::Max(perf::kPipelineCreateMaxNs, perfNs);
         }
-#   if defined(__SWITCH__)
         if (countMisses) {
             device->notePipelineCreation(res, creationFeedback, feedback);
         }
-#   endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
             return;
@@ -3306,6 +3361,11 @@ namespace plume {
             VkAttachmentDescription &d = descs[colorRefs.size()];
             d.loadOp = toLoad(loadKey >> 16, d.loadOp);
             d.stencilLoadOp = depthHasStencil ? toLoad(loadKey >> 18, d.stencilLoadOp) : d.loadOp;
+            // android-port (tester vc10): bit 20, the learned depth/stencil DONT_CARE store (VulkanTexture).
+            if ((loadKey >> 20) & 1u) {
+                d.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                d.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            }
         }
 
         VkSubpassDescription subpass = {};
@@ -3377,7 +3437,22 @@ namespace plume {
         count = std::min<uint32_t>(count, uint32_t(results.size()));
         if (count == 0)
             return true;
-	    VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, count, sizeof(uint64_t) * count, results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        // android-port (vc10): the GPU times in perf.txt sometimes read tens of thousands of seconds. Without the
+        // availability flag a VK_NOT_READY answer still wrote the raw tick counts of the queries that were ready, and
+        // the early return below skipped their conversion to ns: raw ticks then sat next to converted values. Now each
+        // query comes with its availability (two words each); an unavailable query reads 0 (the caller skips a span
+        // with a 0 end), the counter is masked to timestampValidBits, and the conversion always runs.
+        std::vector<uint64_t> raw(size_t(count) * 2);
+        VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, count, sizeof(uint64_t) * 2 * count, raw.data(), sizeof(uint64_t) * 2,
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if ((res == VK_SUCCESS) || (res == VK_NOT_READY)) {
+            const uint32_t validBits = device->timestampValidBits;
+            const uint64_t mask = ((validBits == 0) || (validBits >= 64)) ? ~0ULL : ((1ULL << validBits) - 1);
+            for (uint32_t i = 0; i < count; ++i) {
+                results[i] = (raw[2 * i + 1] != 0) ? (raw[2 * i] & mask) : 0;
+            }
+            res = VK_SUCCESS;
+        }
         if (res != VK_SUCCESS) {
 #       if defined(__SWITCH__)
             ReportSwitchDeviceLost(res, "vkGetQueryPoolResults");
@@ -3420,6 +3495,9 @@ namespace plume {
         uint64_t h = 0, l = 0;
         for (uint32_t i = 0; i < count; ++i) {
             uint64_t &result = results[i];
+            if (result == 0) {
+                continue;  // unavailable (android-port vc10)
+            }
             mult64to128(result, uint64_t(timestampPeriod * double(1 << shift_bits)), h, l);
             result = l;
             result >>= shift_bits;
@@ -3569,6 +3647,25 @@ namespace plume {
             return;
         }
 
+        // android-port (tester vc10): contents tracking. A move out of UNKNOWN into an attachment layout leaves the
+        // contents undefined (the transition comes from VK_IMAGE_LAYOUT_UNDEFINED); a move into a layout something else
+        // writes in makes them valid; a depth target moved to a layout that reads it has its stored contents read.
+        for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            const VulkanTexture *t = static_cast<const VulkanTexture *>(textureBarriers[i].texture);
+            if (t == nullptr) {
+                continue;
+            }
+            const RenderTextureLayout l = textureBarriers[i].layout;
+            if ((t->textureLayout == RenderTextureLayout::UNKNOWN) && ((l == RenderTextureLayout::COLOR_WRITE) || (l == RenderTextureLayout::DEPTH_WRITE))) {
+                t->contentsValid = false;
+            } else if ((l == RenderTextureLayout::COPY_DEST) || (l == RenderTextureLayout::RESOLVE_DEST) || (l == RenderTextureLayout::GENERAL)) {
+                t->contentsValid = true;
+            }
+            if (isDepthTexture(t) && (l != RenderTextureLayout::DEPTH_WRITE) && (l != RenderTextureLayout::UNKNOWN) && (l != t->textureLayout)) {
+                noteDepthRead(t);
+            }
+        }
+
         // android-port (tester vc9): a barrier list of read-only textures already in that layout (read after read,
         // no layout change) needs no Vulkan barrier, so it no longer ends the render pass (a pass break on a tiler
         // stores and reloads every tile). The stages are still remembered for the next real barrier.
@@ -3594,7 +3691,7 @@ namespace plume {
             }
         }
 
-        endActiveRenderPass();
+        endActiveRenderPass(PassBreak::Barrier);
 
         const bool geometryEnabled = queue->device->capabilities.geometryShader;
         const bool rtEnabled = queue->device->capabilities.raytracing;
@@ -3722,6 +3819,7 @@ namespace plume {
     void VulkanCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
+        passDrew = true;
 
         perf::Add(perf::kDraws);
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
@@ -3730,6 +3828,7 @@ namespace plume {
     void VulkanCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
         assert(activeGraphicsPipelineLayout != nullptr);
         checkActiveRenderPass();
+        passDrew = true;
 
         perf::Add(perf::kDraws);
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
@@ -3969,7 +4068,15 @@ namespace plume {
             return;
         }
 
-        endActiveRenderPass();
+        // android-port (tester vc10): a different framebuffer object over the very same attachments (counted: a
+        // candidate for merging, which needs Renut to reuse the framebuffer object).
+        if ((activeRenderPass != VK_NULL_HANDLE) && (framebuffer != nullptr) && (targetFramebuffer != nullptr)) {
+            const VulkanFramebuffer *next = static_cast<const VulkanFramebuffer *>(framebuffer);
+            if ((next->colorAttachments == targetFramebuffer->colorAttachments) && (next->depthAttachment == targetFramebuffer->depthAttachment)) {
+                perf::Add(perf::kPassBreakSameTargets);
+            }
+        }
+        endActiveRenderPass(PassBreak::Framebuffer);
         pendingLoadKey = 0;
 
         if (framebuffer != nullptr) {
@@ -4116,7 +4223,7 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) {
-        endActiveRenderPass();
+        endActiveRenderPass(PassBreak::Copy);
 
         assert(dstBuffer.ref != nullptr);
         assert(srcBuffer.ref != nullptr);
@@ -4132,7 +4239,7 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLocation, const RenderTextureCopyLocation &srcLocation, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox) {
-        endActiveRenderPass();
+        endActiveRenderPass(PassBreak::Copy);
         
         assert(dstLocation.type != RenderTextureCopyType::UNKNOWN);
         assert(srcLocation.type != RenderTextureCopyType::UNKNOWN);
@@ -4231,7 +4338,7 @@ namespace plume {
     }
 
     void VulkanCommandList::copyBuffer(const RenderBuffer *dstBuffer, const RenderBuffer *srcBuffer) {
-        endActiveRenderPass();
+        endActiveRenderPass(PassBreak::Copy);
 
         assert(dstBuffer != nullptr);
         assert(srcBuffer != nullptr);
@@ -4247,7 +4354,7 @@ namespace plume {
     }
 
     void VulkanCommandList::copyTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture) {
-        endActiveRenderPass();
+        endActiveRenderPass(PassBreak::Copy);
 
         assert(dstTexture != nullptr);
         assert(srcTexture != nullptr);
@@ -4419,7 +4526,11 @@ namespace plume {
         // android-port (tester vc9, Mali tile bandwidth): the contents are not needed, so the next render pass that
         // has the texture as an attachment does not read it from memory (VulkanTexture::contentsDiscarded).
         if (texture != nullptr) {
-            static_cast<const VulkanTexture *>(texture)->contentsDiscarded = true;
+            const VulkanTexture *t = static_cast<const VulkanTexture *>(texture);
+            t->contentsDiscarded = true;
+            if (isDepthTexture(t)) {
+                noteDepthOverwritten(t);  // android-port (vc10)
+            }
         }
     }
 
@@ -4470,6 +4581,44 @@ namespace plume {
             }
         }
 
+        // android-port (tester vc10): a LOAD of contents nothing wrote (the image only just left UNKNOWN) reads
+        // nothing worth reading: colour starts cleared to 0, depth/stencil don't-care.
+        uint32_t invalidSkipped = 0;
+        for (uint32_t i = 0; i < colorCount && i < 8; i++) {
+            if ((((key >> (i * 2)) & 3u) == 0) && !fb->colorAttachments[i]->contentsValid) {
+                key |= 1u << (i * 2);
+                pendingClears[i].color = {};
+                invalidSkipped++;
+            }
+        }
+        passDepthStoreSkip = false;
+        if (fb->hasDepth && (fb->depthAttachment != nullptr)) {
+            const VulkanTexture *depth = fb->depthAttachment;
+            if (!fb->depthAttachmentReadOnly) {
+                if (!depth->contentsValid) {
+                    if (((key >> 16) & 3u) == 0) { key |= 2u << 16; invalidSkipped++; }
+                    if (((key >> 18) & 3u) == 0) key |= 2u << 18;
+                }
+                const bool depthOverwritten = ((key >> 16) & 3u) != 0;
+                const bool stencilOverwritten = !fb->depthHasStencil || (((key >> 18) & 3u) != 0);
+                if (depthOverwritten && stencilOverwritten) {
+                    noteDepthOverwritten(depth);
+                } else {
+                    noteDepthRead(depth);
+                }
+                if (DepthStoreSkip.load(std::memory_order_relaxed) && !depth->depthStoreNeeded && (depth->depthStoreWasted >= kDepthStoreEvidence)) {
+                    key |= 1u << 20;
+                    passDepthStoreSkip = true;
+                }
+            } else {
+                noteDepthRead(depth);
+            }
+        }
+        if (invalidSkipped != 0) {
+            perf::Add(perf::kLoadsSkippedInvalid, invalidSkipped);
+        }
+        passDrew = false;
+
         VkRenderPassBeginInfo beginInfo = {};
         beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         beginInfo.renderPass = fb->getRenderPass(key);
@@ -4477,7 +4626,7 @@ namespace plume {
         beginInfo.renderArea.extent.width = fb->width;
         beginInfo.renderArea.extent.height = fb->height;
         const uint32_t attachmentCount = colorCount + (fb->hasDepth ? 1u : 0u);
-        if (key != 0) {
+        if ((key & 0xFFFFFu) != 0) {
             beginInfo.clearValueCount = attachmentCount < 9 ? attachmentCount : 9;
             beginInfo.pClearValues = pendingClears;
         }
@@ -4498,11 +4647,14 @@ namespace plume {
             perf::Add(perf::kLoadOpsLoad, loads);
             perf::Add(perf::kLoadOpsClear, clears);
             perf::Add(perf::kLoadOpsDontCare, dontCares);
-            perf::Add(perf::kStoreOpsStore, attachmentCount - ((fb->hasDepth && fb->depthAttachmentReadOnly && fb->device->loadStoreOpNoneSupported) ? 1u : 0u));
+            perf::Add(perf::kStoreOpsStore, attachmentCount - ((fb->hasDepth && ((fb->depthAttachmentReadOnly && fb->device->loadStoreOpNoneSupported) || passDepthStoreSkip)) ? 1u : 0u));
+            if (passDepthStoreSkip) {
+                perf::Add(perf::kStoresSkippedDepth);
+            }
         }
     }
 
-    void VulkanCommandList::endActiveRenderPass() {
+    void VulkanCommandList::endActiveRenderPass(PassBreak reason) {
         // android-port (tester vc9): clears recorded for a pass that never drew still happen (a pass that only clears).
         if ((activeRenderPass == VK_NULL_HANDLE) && (pendingLoadKey != 0) && (targetFramebuffer != nullptr)) {
             beginPassNow();
@@ -4511,6 +4663,27 @@ namespace plume {
         if (activeRenderPass != VK_NULL_HANDLE) {
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
+            // android-port (tester vc10): what the pass left behind, and why it ended.
+            if (const VulkanFramebuffer *fb = targetFramebuffer) {
+                for (const VulkanTexture *c : fb->colorAttachments) {
+                    c->contentsValid = true;
+                }
+                if (fb->hasDepth && (fb->depthAttachment != nullptr) && !fb->depthAttachmentReadOnly) {
+                    const VulkanTexture *d = fb->depthAttachment;
+                    d->contentsValid = true;
+                    d->depthStoreSkipped = passDepthStoreSkip;
+                    d->depthStoreAwaiting = true;
+                }
+            }
+            passDepthStoreSkip = false;
+            if (perf::On()) {
+                perf::Add(!passDrew ? perf::kPassBreakClearOnly
+                          : reason == PassBreak::Framebuffer ? perf::kPassBreakFramebuffer
+                          : reason == PassBreak::Barrier ? perf::kPassBreakBarrier
+                          : reason == PassBreak::Copy ? perf::kPassBreakCopy
+                                                      : perf::kPassBreakOther);
+            }
+            passDrew = false;
         }
     }
 
@@ -5103,6 +5276,8 @@ namespace plume {
         pickFamilyQueue(RenderCommandListType::DIRECT, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT);
         pickFamilyQueue(RenderCommandListType::COMPUTE, VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT);
         pickFamilyQueue(RenderCommandListType::COPY, VK_QUEUE_TRANSFER_BIT);
+        // android-port (vc10): the direct queue's timestamp width (VulkanQueryPool::queryResults masks to it).
+        timestampValidBits = queueFamilyProperties[queueFamilyIndices[toFamilyIndex(RenderCommandListType::DIRECT)]].timestampValidBits;
 
         // Create the struct to store the virtual queues.
         queueFamilies.resize(queueFamilyCount);
@@ -5256,9 +5431,7 @@ namespace plume {
 
         // Fill Vulkan-only capabilities.
         loadStoreOpNoneSupported = supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
-#   if defined(__SWITCH__)
         pipelineCreationFeedback = supportedOptionalExtensions.find(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME) != supportedOptionalExtensions.end();
-#   endif
 
         if (!nullDescriptorSupported) {
             nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
@@ -5275,7 +5448,15 @@ namespace plume {
         // On Horizon the driver id is the package version, so a new Mesa build does not necessarily
         // change the cache UUID. The build tag supplied by the application covers that case.
         uint64_t key = 0xCBF29CE484222325ULL;
+#   if defined(__SWITCH__)
         key = fnv1a64(key, PipelineCacheBuildTag.data(), PipelineCacheBuildTag.size());
+#   else
+        // android-port (vc10): the build tag (Renut's shader package sizes) is left out of the key. With it in, every
+        // new APK whose shader cache changed by a byte started the driver's cache over: the owner's first vc9 run loaded
+        // 0.0 MB and compiled every pipeline again (300-1000 ms each on Mali, the hitches on moves). The driver's cache
+        // is keyed by the pipeline's own contents (SPIR-V, state), so the entries of shaders that did not change stay
+        // valid across builds and stale ones are never matched; the file is bounded by PipelineCacheMaxBytes instead.
+#   endif
         key = fnv1a64(key, &physicalDeviceProperties.vendorID, sizeof(physicalDeviceProperties.vendorID));
         key = fnv1a64(key, &physicalDeviceProperties.deviceID, sizeof(physicalDeviceProperties.deviceID));
         key = fnv1a64(key, &physicalDeviceProperties.driverVersion, sizeof(physicalDeviceProperties.driverVersion));
@@ -5283,22 +5464,47 @@ namespace plume {
         pipelineCacheKey = key;
         pipelineCachePath = PipelineCachePath;
 
-        auto readCacheFile = [&](const std::string &path, std::vector<uint8_t> &data) {
-            if (FILE *file = fopen(path.c_str(), "rb")) {
-                PipelineCacheFileHeader header = {};
-                if ((fread(&header, sizeof(header), 1, file) == 1) &&
-                    (memcmp(header.magic, PipelineCacheMagic, sizeof(PipelineCacheMagic)) == 0) &&
-                    (header.version == PipelineCacheVersion) &&
-                    ((header.key == pipelineCacheKey) || ((PipelineCacheLegacyKey != 0) && (header.key == PipelineCacheLegacyKey))) &&
-                    (header.dataSize > 0) && (header.dataSize < (512ULL << 20))) {
-                    data.resize(size_t(header.dataSize));
-                    if (fread(data.data(), 1, data.size(), file) != data.size()) {
-                        data.clear();
-                    }
-                }
-
-                fclose(file);
+        // android-port (vc10): a file under another key (an earlier build's, whose key held its build tag) is still
+        // loaded when the driver's own header inside it names this device and cache UUID (Vulkan's
+        // VkPipelineCacheHeaderVersionOne: header size, version 1, vendor, device, UUID). The driver checks it again.
+        auto driverHeaderMatches = [&](const std::vector<uint8_t> &data) {
+            if (data.size() < 32) {
+                return false;
             }
+            uint32_t words[4];
+            memcpy(words, data.data(), sizeof(words));
+            return (words[0] >= 32) && (words[1] == 1) && (words[2] == physicalDeviceProperties.vendorID) &&
+                (words[3] == physicalDeviceProperties.deviceID) &&
+                (memcmp(data.data() + 16, physicalDeviceProperties.pipelineCacheUUID, VK_UUID_SIZE) == 0);
+        };
+
+        auto readCacheFile = [&](const std::string &path, std::vector<uint8_t> &data) {
+            FILE *file = fopen(path.c_str(), "rb");
+            if (file == nullptr) {
+                pipelineCacheLoadNote = "no file at " + path + " (first run, or never saved)";
+                return;
+            }
+            PipelineCacheFileHeader header = {};
+            if ((fread(&header, sizeof(header), 1, file) != 1) || (memcmp(header.magic, PipelineCacheMagic, sizeof(PipelineCacheMagic)) != 0) ||
+                (header.version != PipelineCacheVersion)) {
+                pipelineCacheLoadNote = "rejected: not a pipeline cache file of this version";
+            } else if ((header.dataSize == 0) || (header.dataSize >= PipelineCacheMaxBytes)) {
+                pipelineCacheLoadNote = "rejected: size " + std::to_string(header.dataSize) + " bytes (empty or over the cap; started over)";
+            } else {
+                data.resize(size_t(header.dataSize));
+                if (fread(data.data(), 1, data.size(), file) != data.size()) {
+                    data.clear();
+                    pipelineCacheLoadNote = "rejected: file cut short";
+                } else if ((header.key == pipelineCacheKey) || ((PipelineCacheLegacyKey != 0) && (header.key == PipelineCacheLegacyKey))) {
+                    pipelineCacheLoadNote = "loaded (same key)";
+                } else if (driverHeaderMatches(data)) {
+                    pipelineCacheLoadNote = "loaded (earlier build's file; the driver header matches this GPU and driver)";
+                } else {
+                    data.clear();
+                    pipelineCacheLoadNote = "rejected: written by another GPU driver (vendor / device / cache UUID differ)";
+                }
+            }
+            fclose(file);
         };
 
         std::vector<uint8_t> initialData;
@@ -5334,7 +5540,10 @@ namespace plume {
 
         pipelineCacheSavedSize = initialData.size();
         perf::AddGauge(perf::kPipelineCacheLoadedBytes, int64_t(initialData.size()));
+        perf::AddGauge(perf::kPipelineCacheSavedBytes, int64_t(initialData.size()));  // the file's size until a save
         fprintf(stderr, "Pipeline cache: %s (%zu bytes loaded).\n", pipelineCachePath.c_str(), initialData.size());
+        PlumePerfEvent(("pipeline cache " + pipelineCachePath + ": " + pipelineCacheLoadNote + ", " +
+                        std::to_string(initialData.size() >> 10) + " KB given to the driver").c_str());
     }
 
     bool VulkanDevice::savePipelineCache() {
@@ -5408,6 +5617,7 @@ namespace plume {
             return false;
         }
 
+        perf::AddGauge(perf::kPipelineCacheSavedBytes, int64_t(dataSize) - int64_t(pipelineCacheSavedSize));
         pipelineCacheSavedSize = dataSize;
 #   if defined(__SWITCH__)
         if (saveOnMiss) {
@@ -5417,15 +5627,16 @@ namespace plume {
         return true;
     }
 
-#   if defined(__SWITCH__)
     void VulkanDevice::notePipelineCreation(VkResult result, const VkPipelineCreationFeedback &feedback, bool reported) {
-        const bool hit = reported && (result == VK_SUCCESS) && ((feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0) &&
-            ((feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0);
+        const bool valid = reported && (result == VK_SUCCESS) && ((feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0);
+        const bool hit = valid && ((feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0);
         if (!hit) {
             pipelineCacheMisses.fetch_add(1, std::memory_order_acq_rel);
         }
+        // android-port (vc10): the profiler's counts. A driver may leave the hit bit clear even on a hit (the bit is a
+        // hint): 'unknown' is a creation without valid feedback.
+        perf::Add(!valid ? perf::kPipelineCacheUnknown : hit ? perf::kPipelineCacheHits : perf::kPipelineCacheMisses);
     }
-#   endif
 
     VulkanDevice::~VulkanDevice() {
         release();

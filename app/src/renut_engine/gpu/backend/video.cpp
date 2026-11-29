@@ -619,11 +619,20 @@ void CollectGpuTime(VideoState &s, uint32_t slot) {
   pool->queryResults();
   const uint64_t *ns = pool->getResults();
   uint64_t total = 0;
+  // android-port (vc10): a span with an unavailable end (0), a wrapped counter (end before start) or a span longer than
+  // a second (a query from another frame) is left out, and a frame with no valid span reports nothing, instead of the
+  // tens of thousands of seconds vc9's perf.txt showed.
+  constexpr uint64_t kMaxSpanNs = 1000000000ull;
+  uint32_t valid = 0;
   for (uint32_t i = 0; i < lists; ++i) {
-    if (ns[2 * i + 1] > ns[2 * i])
-      total += ns[2 * i + 1] - ns[2 * i];
+    const uint64_t b = ns[2 * i], e = ns[2 * i + 1];
+    if (b != 0 && e > b && e - b < kMaxSpanNs) {
+      total += e - b;
+      ++valid;
+    }
   }
-  frame_stats::OnGpuFrame(double(total) / 1e6);
+  if (valid != 0 && total < kMaxSpanNs)
+    frame_stats::OnGpuFrame(double(total) / 1e6);
 }
 
 } // namespace

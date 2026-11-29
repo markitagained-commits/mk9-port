@@ -116,6 +116,22 @@ public class SettingsActivity extends Activity {
                 c("Off", q("off")));
         slider("Opacity", "touch_controls_opacity", 45, 5, 100, "%");
         slider("Size", "touch_controls_scale", 100, 50, 200, "%");
+        // vc10: movement control and per-button mapping (each fighting button's Xbox 360 input).
+        option("Movement", "touch_controls_movement", "joystick", c("Joystick (floating)", q("joystick")),
+                c("D-pad (fixed, 8-way)", q("dpad")), c("Both", q("both")));
+        list.addView(text("Button mapping: MK9's Xbox 360 defaults are X = Front Punch, Y = Back Punch, A = Front Kick, "
+                + "B = Back Kick, RT = Block, RB = Throw, LB = Tag, LT = Flip Stance, LT+RT = X-Ray (enhanced specials: "
+                + "the special's last button + Block). Change one only if you changed the same action in the game's own "
+                + "controller setup.", 12, Color.rgb(150, 150, 150)));
+        mapOption("Front Punch (FP)", "touch_map_fp", "X");
+        mapOption("Back Punch (BP)", "touch_map_bp", "Y");
+        mapOption("Front Kick (FK)", "touch_map_fk", "A");
+        mapOption("Back Kick (BK)", "touch_map_bk", "B");
+        mapOption("Block", "touch_map_block", "RT");
+        mapOption("Throw", "touch_map_throw", "RB");
+        mapOption("Tag", "touch_map_tag", "LB");
+        mapOption("Flip Stance", "touch_map_flip", "LT");
+        mapOption("X-Ray", "touch_map_xray", "LT+RT");
 
         section("Diagnostics");
         option("Log detail", "log_level", "warn", c("Normal", q("warn")), c("Detailed (info)", q("info")));
@@ -127,6 +143,17 @@ public class SettingsActivity extends Activity {
     }
 
     static String q(String s) { return Mk9Config.quote(s); }
+
+    /** vc10: one on-screen fighting button's Xbox input (touch_map_* in mk9.toml); the default first. */
+    private void mapOption(String label, String key, String def) {
+        String[] inputs = {"X", "Y", "A", "B", "LB", "RB", "LT", "RT", "LT+RT"};
+        java.util.List<Choice> choices = new java.util.ArrayList<>();
+        choices.add(c(def + " (default)", q(def)));
+        for (String in : inputs) {
+            if (!in.equals(def)) choices.add(c(in, q(in)));
+        }
+        option(label, key, def, choices.toArray(new Choice[0]));
+    }
 
     /** vc8: the tester shows the FPS counter (with the profiler's bottleneck line) unless it was turned off. */
     static boolean overlayDefault(android.content.Context c) {

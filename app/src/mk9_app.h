@@ -23,6 +23,7 @@
 #include "mk9_hang_watch.h"
 #include "mk9_file_check.h"
 #include "mk9_old_nro.h"
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc10)
 #include "thorhax_intro.h"  // app/thorhax_intro (from usf4-nx)
 
 // mk9-nx (2026-10-20): Renut's Direct3D-level renderer (src/renut_engine/gpu, from reNut by masterspike52 through
@@ -122,6 +123,8 @@ class Mk9App : public rex::ReXApp {
     mk9::old_nro::AtStart();
     // Switch (1.0.1): the game files against the release's list; a bad one is named on screen and the game ends here.
     mk9::file_check::AtStart(game_data_root());
+    // android-port (tester vc10): the game's own pad bindings into perf.txt (the touch pad's mapping check).
+    mk9::perf::LogGameInputBindings(game_data_root().string().c_str());
     // The Thorhax intro video, while the game boots behind it (nothing has the window or the audio device yet).
     thorhax::intro::Start();
     mk9::file_check::TestAfterIntroStarted();
