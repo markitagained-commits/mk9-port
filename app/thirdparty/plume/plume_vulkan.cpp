@@ -2452,6 +2452,7 @@ namespace plume {
         writeDescriptor.pTexelBufferView = texelBufferView;
 
         perf::Scope perfScope(perf::kDescriptorWriteNs, perf::kDescriptorWrites);
+        writeGeneration++;
         vkUpdateDescriptorSets(device->vk, 1, &writeDescriptor, 0, nullptr);
     }
 
@@ -3208,6 +3209,8 @@ namespace plume {
             attachment.initialLayout = depthReference.layout;
             attachment.finalLayout = depthReference.layout;
             attachments.emplace_back(attachment);
+            hasDepth = true;
+            depthHasStencil = RenderFormatIsStencil(depthAttachmentViewDesc.format);
         }
 
         VkSubpassDescription subpass = {};
@@ -3231,6 +3234,9 @@ namespace plume {
             fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X.\n", res);
             return;
         }
+        attachmentDescs = attachments;
+        colorRefs = colorReferences;
+        depthRef = depthReference;
         
         VkFramebufferCreateInfo fbInfo = {};
         fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -3253,6 +3259,10 @@ namespace plume {
             vkDestroyFramebuffer(device->vk, vk, nullptr);
         }
 
+        for (auto &variant : passVariants) {
+            vkDestroyRenderPass(device->vk, variant.second, nullptr);
+        }
+
         if (renderPass != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device->vk, renderPass, nullptr);
         }
@@ -3264,6 +3274,60 @@ namespace plume {
 
     uint32_t VulkanFramebuffer::getHeight() const {
         return height;
+    }
+
+    // android-port (tester vc9): a render pass compatible with renderPass (same attachments, formats, samples and
+    // subpass; only load ops differ), so the same VkFramebuffer begins it.
+    VkRenderPass VulkanFramebuffer::getRenderPass(uint32_t loadKey) const {
+        if (loadKey == 0 || renderPass == VK_NULL_HANDLE) {
+            return renderPass;
+        }
+
+        for (const auto &variant : passVariants) {
+            if (variant.first == loadKey) {
+                return variant.second;
+            }
+        }
+
+        auto toLoad = [](uint32_t bits, VkAttachmentLoadOp base) {
+            switch (bits & 3u) {
+            case 1: return VK_ATTACHMENT_LOAD_OP_CLEAR;
+            case 2: return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            default: return base;
+            }
+        };
+
+        std::vector<VkAttachmentDescription> descs = attachmentDescs;
+        for (uint32_t i = 0; i < colorRefs.size() && i < 8; i++) {
+            descs[i].loadOp = toLoad(loadKey >> (i * 2), descs[i].loadOp);
+        }
+
+        if (hasDepth && !depthAttachmentReadOnly) {
+            VkAttachmentDescription &d = descs[colorRefs.size()];
+            d.loadOp = toLoad(loadKey >> 16, d.loadOp);
+            d.stencilLoadOp = depthHasStencil ? toLoad(loadKey >> 18, d.stencilLoadOp) : d.loadOp;
+        }
+
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.pColorAttachments = !colorRefs.empty() ? colorRefs.data() : nullptr;
+        subpass.colorAttachmentCount = uint32_t(colorRefs.size());
+        subpass.pDepthStencilAttachment = hasDepth ? &depthRef : nullptr;
+
+        VkRenderPassCreateInfo passInfo = {};
+        passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        passInfo.pAttachments = descs.data();
+        passInfo.attachmentCount = uint32_t(descs.size());
+        passInfo.pSubpasses = &subpass;
+        passInfo.subpassCount = 1;
+
+        VkRenderPass pass = VK_NULL_HANDLE;
+        if (vkCreateRenderPass(device->vk, &passInfo, nullptr, &pass) != VK_SUCCESS) {
+            return renderPass;
+        }
+
+        passVariants.emplace_back(loadKey, pass);
+        return pass;
     }
 
     bool VulkanFramebuffer::contains(const VulkanTexture *attachment) const {
@@ -3421,10 +3485,54 @@ namespace plume {
         viewportBound = false;
         scissorBound = false;
         depthBiasBound = false;
+        for (auto &point : boundSets) {
+            for (auto &b : point) {
+                b = BoundSet();
+            }
+        }
+    }
+
+    // android-port (tester vc9): true when the set, the layout it was bound with, its descriptors and its dynamic
+    // offsets are what is bound at that index already (the bind is skipped); otherwise remembers the new binding.
+    bool VulkanCommandList::bindSetFiltered(uint32_t point, const VulkanPipelineLayout *layout, const VulkanDescriptorSet *set, uint32_t setIndex, const uint32_t *dynamicOffsets, uint32_t dynamicCount) {
+        if ((setIndex >= MaxCachedSets) || (dynamicCount > MaxCachedDynamicOffsets)) {
+            if (setIndex < MaxCachedSets) {
+                boundSets[point][setIndex] = BoundSet();
+            }
+            return false;
+        }
+
+        BoundSet &b = boundSets[point][setIndex];
+        if ((b.set == set->vk) && (b.layout == layout->vk) && (b.generation == set->writeGeneration) && (b.dynamicCount == dynamicCount) &&
+            ((dynamicCount == 0) || (memcmp(b.dynamicOffsets, dynamicOffsets, dynamicCount * sizeof(uint32_t)) == 0))) {
+            perf::Add(perf::kDescriptorSetBindsSkipped);
+            return true;
+        }
+
+        // A bind with another layout can disturb the sets bound with the old one at other indices: forget them.
+        if (b.layout != layout->vk) {
+            for (auto &other : boundSets[point]) {
+                if (other.layout != layout->vk) {
+                    other = BoundSet();
+                }
+            }
+        }
+
+        b.set = set->vk;
+        b.layout = layout->vk;
+        b.generation = set->writeGeneration;
+        b.dynamicCount = dynamicCount;
+        if (dynamicCount > 0) {
+            memcpy(b.dynamicOffsets, dynamicOffsets, dynamicCount * sizeof(uint32_t));
+        }
+        return false;
     }
 
     void VulkanCommandList::begin() {
         resetStateCache();
+        targetFramebuffer = nullptr;
+        activeRenderPass = VK_NULL_HANDLE;
+        pendingLoadKey = 0;
         vkResetCommandBuffer(vk, 0);
 
         VkCommandBufferBeginInfo beginInfo = {};
@@ -3459,6 +3567,31 @@ namespace plume {
 
         if ((bufferBarriersCount == 0) && (textureBarriersCount == 0)) {
             return;
+        }
+
+        // android-port (tester vc9): a barrier list of read-only textures already in that layout (read after read,
+        // no layout change) needs no Vulkan barrier, so it no longer ends the render pass (a pass break on a tiler
+        // stores and reloads every tile). The stages are still remembered for the next real barrier.
+        if (bufferBarriersCount == 0) {
+            bool allNoOp = true;
+            for (uint32_t i = 0; i < textureBarriersCount; i++) {
+                const VulkanTexture *t = static_cast<const VulkanTexture *>(textureBarriers[i].texture);
+                const RenderTextureLayout l = textureBarriers[i].layout;
+                const bool readOnly = (l == RenderTextureLayout::SHADER_READ) || (l == RenderTextureLayout::DEPTH_READ) || (l == RenderTextureLayout::COPY_SOURCE);
+                if (!readOnly || (t->textureLayout != l) || ((targetFramebuffer != nullptr) && (activeRenderPass != VK_NULL_HANDLE) && targetFramebuffer->contains(t))) {
+                    allNoOp = false;
+                    break;
+                }
+            }
+
+            if (allNoOp) {
+                for (uint32_t i = 0; i < textureBarriersCount; i++) {
+                    VulkanTexture *t = static_cast<VulkanTexture *>(textureBarriers[i].texture);
+                    t->barrierStages |= stages;
+                }
+                perf::Add(perf::kPassBreaksAvoided);
+                return;
+            }
         }
 
         endActiveRenderPass();
@@ -3532,6 +3665,11 @@ namespace plume {
             srcStageMask |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
             interfaceTexture->textureLayout = textureBarrier.layout;
             interfaceTexture->barrierStages = stages;
+            // android-port (tester vc9): used for anything but an attachment (copy, resolve, storage, sampling): what
+            // that writes or reads must be kept, so a pending discard (VulkanTexture::contentsDiscarded) is dropped.
+            if ((textureBarrier.layout != RenderTextureLayout::COLOR_WRITE) && (textureBarrier.layout != RenderTextureLayout::DEPTH_WRITE)) {
+                interfaceTexture->contentsDiscarded = false;
+            }
         }
         
         if (bufferMemoryBarriers.empty() && imageMemoryBarriers.empty()) {
@@ -3824,7 +3962,15 @@ namespace plume {
     }
 
     void VulkanCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
+        // android-port (tester vc9): the same framebuffer again keeps its render pass open (a pass break on a tiler
+        // stores every tile and loads it back).
+        if ((framebuffer != nullptr) && (framebuffer == targetFramebuffer)) {
+            perf::Add(perf::kPassBreaksAvoided);
+            return;
+        }
+
         endActiveRenderPass();
+        pendingLoadKey = 0;
 
         if (framebuffer != nullptr) {
             const VulkanFramebuffer *interfaceFramebuffer = static_cast<const VulkanFramebuffer *>(framebuffer);
@@ -3848,6 +3994,21 @@ namespace plume {
         vkCmdSetDepthBias(vk, depthBias, depthBiasClamp, slopeScaledDepthBias);
         memcpy(boundDepthBias, values, sizeof(values));
         depthBiasBound = true;
+    }
+
+    // android-port (tester vc9): the clear rectangles cover the whole framebuffer (none = all of it).
+    static bool coversFramebuffer(const VulkanFramebuffer *fb, const RenderRect *rects, uint32_t count) {
+        if (count == 0) {
+            return true;
+        }
+
+        for (uint32_t i = 0; i < count; i++) {
+            if ((rects[i].left <= 0) && (rects[i].top <= 0) && (rects[i].right >= int32_t(fb->width)) && (rects[i].bottom >= int32_t(fb->height))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     static void clearCommonRectVector(uint32_t width, uint32_t height, const RenderRect *clearRects, uint32_t clearRectsCount, std::vector<VkClearRect> &rectVector) {
@@ -3882,6 +4043,18 @@ namespace plume {
         assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
         assert((clearRectsCount == 0) || (clearRects != nullptr));
 
+        // android-port (tester vc9): a clear of the whole target before the pass began becomes its LOAD_OP_CLEAR.
+        if ((activeRenderPass == VK_NULL_HANDLE) && (attachmentIndex < 8) && coversFramebuffer(targetFramebuffer, clearRects, clearRectsCount)) {
+            pendingLoadKey = (pendingLoadKey & ~(3u << (attachmentIndex * 2))) | (1u << (attachmentIndex * 2));
+            auto &rgba = pendingClears[attachmentIndex].color.float32;
+            rgba[0] = colorValue.r;
+            rgba[1] = colorValue.g;
+            rgba[2] = colorValue.b;
+            rgba[3] = colorValue.a;
+            perf::Add(perf::kClearsFolded);
+            return;
+        }
+
         checkActiveRenderPass();
 
         thread_local std::vector<VkClearRect> rectVector;
@@ -3901,6 +4074,27 @@ namespace plume {
     void VulkanCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
         assert(targetFramebuffer != nullptr);
         assert((clearRectsCount == 0) || (clearRects != nullptr));
+
+        // android-port (tester vc9): as clearColor. A depth-only clear of a depth/stencil target keeps the stencil
+        // loaded; a format without stencil ignores clearStencil (as vkCmdClearAttachments would not touch it).
+        const VulkanFramebuffer *fb = targetFramebuffer;
+        if ((activeRenderPass == VK_NULL_HANDLE) && fb->hasDepth && !fb->depthAttachmentReadOnly && (clearDepth || clearStencil) &&
+            coversFramebuffer(fb, clearRects, clearRectsCount)) {
+            const bool stencilToo = clearStencil && fb->depthHasStencil;
+            if (clearDepth || stencilToo) {
+                const uint32_t depthIndex = uint32_t(fb->colorAttachments.size());
+                if (clearDepth) {
+                    pendingLoadKey = (pendingLoadKey & ~(3u << 16)) | (1u << 16);
+                    pendingClears[depthIndex].depthStencil.depth = depthValue;
+                }
+                if (stencilToo) {
+                    pendingLoadKey = (pendingLoadKey & ~(3u << 18)) | (1u << 18);
+                    pendingClears[depthIndex].depthStencil.stencil = stencilValue;
+                }
+                perf::Add(perf::kClearsFolded);
+                return;
+            }
+        }
 
         checkActiveRenderPass();
 
@@ -4222,7 +4416,11 @@ namespace plume {
     }
 
     void VulkanCommandList::discardTexture(const RenderTexture* texture) {
-        // Not required in Vulkan.
+        // android-port (tester vc9, Mali tile bandwidth): the contents are not needed, so the next render pass that
+        // has the texture as an attachment does not read it from memory (VulkanTexture::contentsDiscarded).
+        if (texture != nullptr) {
+            static_cast<const VulkanTexture *>(texture)->contentsDiscarded = true;
+        }
     }
 
     void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
@@ -4243,18 +4441,73 @@ namespace plume {
         assert(targetFramebuffer != nullptr);
         
         if (activeRenderPass == VK_NULL_HANDLE) {
-            VkRenderPassBeginInfo beginInfo = {};
-            beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-            beginInfo.renderPass = targetFramebuffer->renderPass;
-            beginInfo.framebuffer = targetFramebuffer->vk;
-            beginInfo.renderArea.extent.width = targetFramebuffer->width;
-            beginInfo.renderArea.extent.height = targetFramebuffer->height;
-            vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
-            activeRenderPass = targetFramebuffer->renderPass;
+            beginPassNow();
+        }
+    }
+
+    // android-port (tester vc9): begins the target's render pass with the load ops the recorded clears and discards
+    // ask for (the variant of VulkanFramebuffer::getRenderPass), and counts them for the profiler.
+    void VulkanCommandList::beginPassNow() {
+        const VulkanFramebuffer *fb = targetFramebuffer;
+        uint32_t key = pendingLoadKey;
+        const uint32_t colorCount = uint32_t(fb->colorAttachments.size());
+        for (uint32_t i = 0; i < colorCount && i < 8; i++) {
+            if (fb->colorAttachments[i]->contentsDiscarded) {
+                fb->colorAttachments[i]->contentsDiscarded = false;
+                if (((key >> (i * 2)) & 3u) == 0) {
+                    // A new or discarded colour target starts as transparent black: as cheap as DONT_CARE on a tiler
+                    // (no read from memory) and never shows stale tiles.
+                    key |= 1u << (i * 2);
+                    pendingClears[i].color = {};
+                }
+            }
+        }
+        if (fb->hasDepth && (fb->depthAttachment != nullptr) && fb->depthAttachment->contentsDiscarded) {
+            fb->depthAttachment->contentsDiscarded = false;
+            if (!fb->depthAttachmentReadOnly) {
+                if (((key >> 16) & 3u) == 0) key |= 2u << 16;
+                if (((key >> 18) & 3u) == 0) key |= 2u << 18;
+            }
+        }
+
+        VkRenderPassBeginInfo beginInfo = {};
+        beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        beginInfo.renderPass = fb->getRenderPass(key);
+        beginInfo.framebuffer = fb->vk;
+        beginInfo.renderArea.extent.width = fb->width;
+        beginInfo.renderArea.extent.height = fb->height;
+        const uint32_t attachmentCount = colorCount + (fb->hasDepth ? 1u : 0u);
+        if (key != 0) {
+            beginInfo.clearValueCount = attachmentCount < 9 ? attachmentCount : 9;
+            beginInfo.pClearValues = pendingClears;
+        }
+        vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
+        activeRenderPass = beginInfo.renderPass;
+        pendingLoadKey = 0;
+
+        if (perf::On()) {
+            perf::Add(perf::kRenderPasses);
+            uint32_t loads = 0, clears = 0, dontCares = 0;
+            for (uint32_t i = 0; i < attachmentCount && i < 9; i++) {
+                const uint32_t bits = (i < colorCount) ? ((key >> (i * 2)) & 3u) : ((key >> 16) & 3u);
+                const bool readOnlyDepth = (i >= colorCount) && fb->depthAttachmentReadOnly;
+                if (bits == 1) clears++;
+                else if (bits == 2) dontCares++;
+                else if (!readOnlyDepth || !fb->device->loadStoreOpNoneSupported) loads++;
+            }
+            perf::Add(perf::kLoadOpsLoad, loads);
+            perf::Add(perf::kLoadOpsClear, clears);
+            perf::Add(perf::kLoadOpsDontCare, dontCares);
+            perf::Add(perf::kStoreOpsStore, attachmentCount - ((fb->hasDepth && fb->depthAttachmentReadOnly && fb->device->loadStoreOpNoneSupported) ? 1u : 0u));
         }
     }
 
     void VulkanCommandList::endActiveRenderPass() {
+        // android-port (tester vc9): clears recorded for a pass that never drew still happen (a pass that only clears).
+        if ((activeRenderPass == VK_NULL_HANDLE) && (pendingLoadKey != 0) && (targetFramebuffer != nullptr)) {
+            beginPassNow();
+        }
+
         if (activeRenderPass != VK_NULL_HANDLE) {
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
@@ -4267,6 +4520,9 @@ namespace plume {
         assert(setIndex < activeGraphicsPipelineLayout->descriptorSetLayouts.size());
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+        if (bindSetFiltered(0, activeGraphicsPipelineLayout, interfaceSet, setIndex, dynamicOffsets, dynamicOffsetsCount)) {
+            return;
+        }
         perf::Add(perf::kDescriptorSetBinds);
         vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
     }
@@ -4277,6 +4533,10 @@ namespace plume {
         assert(setIndex < pipelineLayout->descriptorSetLayouts.size());
 
         const VulkanDescriptorSet *interfaceSet = static_cast<const VulkanDescriptorSet *>(descriptorSet);
+        if ((bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS || bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) &&
+            bindSetFiltered(bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ? 1u : 0u, pipelineLayout, interfaceSet, setIndex, nullptr, 0)) {
+            return;
+        }
         perf::Add(perf::kDescriptorSetBinds);
         vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
     }

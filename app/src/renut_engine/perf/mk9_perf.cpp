@@ -416,7 +416,7 @@ void WriteWindow(double seconds) {
   t.frame_ms_max = std::max(t.frame_ms_max, a.frame_ms_max);
   for (uint32_t i = 0; i < a.frame_count; ++i) ++t.hist_ms[std::min<uint32_t>(a.frame_us10[i] / 100, 255)];
   for (uint32_t i = 0; i < pp::kCounterCount; ++i)
-    if (i != pp::kPipelineCreateMaxNs) t.counters[i] += c[i];
+    if (i != pp::kPipelineCreateMaxNs && i != pp::kDecodeQueueMax) t.counters[i] += c[i];
   t.pipeline_create_max_ns = std::max(t.pipeline_create_max_ns, c[pp::kPipelineCreateMaxNs]);
 
   const int64_t rss = RssKb();
@@ -476,6 +476,15 @@ void WriteWindow(double seconds) {
            c[pp::kDraws] / rf, c[pp::kPipelineBinds] / rf, c[pp::kPipelineBindCalls] / rf, c[pp::kDescriptorWrites] / rf,
            c[pp::kDescriptorSetBinds] / rf, c[pp::kSubmits] / rf, c[pp::kBufferCopies] / rf,
            c[pp::kTextureCopies] / rf, c[pp::kRenderItems] / rf);
+  // android-port (tester vc9): render passes and tile traffic (Mali), redundant binds skipped, BC decode workers.
+  o += Fmt("  passes       : %.1f render passes a frame; attachments loaded %.1f, cleared %.1f, don't-care %.1f, stored "
+           "%.1f a frame; clears folded into load ops %.1f, pass breaks avoided %.1f, descriptor set binds skipped %.0f "
+           "a frame\n",
+           c[pp::kRenderPasses] / rf, c[pp::kLoadOpsLoad] / rf, c[pp::kLoadOpsClear] / rf, c[pp::kLoadOpsDontCare] / rf,
+           c[pp::kStoreOpsStore] / rf, c[pp::kClearsFolded] / rf, c[pp::kPassBreaksAvoided] / rf,
+           c[pp::kDescriptorSetBindsSkipped] / rf);
+  o += Fmt("  decode pool  : %llu BC decode slices on worker threads, deepest queue %llu (window)\n",
+           (unsigned long long)c[pp::kDecodeJobs], (unsigned long long)c[pp::kDecodeQueueMax]);
   o += Fmt("  textures     : %llu uploads (%.1f a frame); CPU untile/convert %.2f MB in %.1f ms; of it BC decoded on the "
            "CPU %.2f MB in %.1f ms (window totals)\n",
            (unsigned long long)c[pp::kTextureUploads], c[pp::kTextureUploads] / rf, c[pp::kTextureReadBytes] / 1048576.0,
@@ -485,9 +494,10 @@ void WriteWindow(double seconds) {
            (unsigned long long)c[pp::kPipelinesCreated], c[pp::kPipelineCreateNs] / 1e6,
            c[pp::kPipelineCreateMaxNs] / 1e6, c[pp::kPipelineLookups] / rf, (unsigned long long)c[pp::kPipelineMisses],
            pp::g_gauges[pp::kPipelineCacheLoadedBytes].load() / 1048576.0);
-  if (c[pp::kMovieFrames])
-    o += Fmt("  movies       : %llu frames decoded (FFmpeg) in %.1f ms\n", (unsigned long long)c[pp::kMovieFrames],
-             c[pp::kMovieDecodeNs] / 1e6);
+  if (c[pp::kMovieFrames] || c[pp::kMovieUploads])
+    o += Fmt("  movies       : %llu frames decoded (FFmpeg) in %.1f ms, %llu uploaded to their texture\n",
+             (unsigned long long)c[pp::kMovieFrames], c[pp::kMovieDecodeNs] / 1e6,
+             (unsigned long long)c[pp::kMovieUploads]);
   o += Fmt("  memory       : RSS %lld MB; GPU buffers %.0f MB (%lld), images %.0f MB (%lld)\n", (long long)(rss / 1024),
            buf_b / 1048576.0, (long long)pp::g_gauges[pp::kGpuBuffers].load(), img_b / 1048576.0,
            (long long)pp::g_gauges[pp::kGpuImages].load());

@@ -9,7 +9,10 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -42,6 +45,16 @@ REXCVAR_DEFINE_INT32(mk9_dump_textures_max_size, 0, "MK9",
                      "mk9_dump_textures_dir: only textures at most this wide and high (0: any size)");
 
 namespace renut::gpu {
+
+// android-port (tester vc9, intro movies not visible): while MK9's FFmpeg movie decoder has a codec open
+// (mk9_movie.cpp calls mk9_renut_movie_open / _close), texture checks hash every byte (not SampleHash's ends and
+// probes: a logo movie's frame is mostly black, so the probes can miss the change) and do not trust the store cards,
+// so each new frame the player writes is uploaded. Off again when the last codec closes.
+std::atomic<int> g_movies_open{0};
+inline bool MoviesOpen() { return g_movies_open.load(std::memory_order_relaxed) > 0; }
+uint64_t g_movie_logged_upload = 0, g_movie_logged_draw = 0;  // movie generation logged (render thread)
+std::atomic<uint64_t> g_movie_generation{0};
+
 
 namespace {
 
@@ -316,7 +329,7 @@ bool ExtentClean(HostTexture &t, uint64_t proven) {
 // the cards prove the bytes unchanged since: then the bytes are those hashed, and so would the hash be.
 uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   KnowGuestExtent(fetch, t);
-  const bool cards = banjo::renut_gpu::StoreCardsOn();
+  const bool cards = banjo::renut_gpu::StoreCardsOn() && !MoviesOpen();  // android-port (vc9): see g_movies_open
   if (cards && ExtentClean(t, t.hash_interval)) {
     t.hash_interval = CardsInterval();
     // The bytes the hash would have read: all of a linear texture; SampleHash's ends and spans of a tiled one.
@@ -361,63 +374,183 @@ struct LevelSource {
   uint32_t x_blocks = 0, y_blocks = 0, z_offset = 0;  // offset inside a packed tail
 };
 
+// android-port (tester vc9): a small pool that splits the CPU BC decode of one big level across worker threads (the
+// render thread takes slices too and waits for the rest). vc8 measured decode bursts of up to 50 MB in 175 ms on the
+// render thread (Mali has no BC sampling). One job at a time; a second caller while a job runs decodes serially.
+namespace {
+
+class RowPool {
+ public:
+  using Fn = void (*)(void *ctx, uint32_t first, uint32_t last);
+
+  static RowPool &Get() {
+    static RowPool pool;
+    return pool;
+  }
+
+  uint32_t workers() const { return worker_count_; }
+
+  // Runs fn over [0, total) in slices of 'slice' rows; false (nothing run) when the pool is busy or has no workers.
+  bool Run(uint32_t total, uint32_t slice, Fn fn, void *ctx) {
+    if (worker_count_ == 0 || total <= slice)
+      return false;
+    std::unique_lock busy(busy_, std::try_to_lock);
+    if (!busy.owns_lock())
+      return false;
+    const uint32_t slices = (total + slice - 1) / slice;
+    {
+      std::lock_guard lock(mutex_);
+      fn_ = fn;
+      ctx_ = ctx;
+      total_ = total;
+      slice_ = slice;
+      next_.store(0, std::memory_order_relaxed);
+      remaining_.store(slices, std::memory_order_relaxed);
+      ++generation_;
+    }
+    plume::perf::Add(plume::perf::kDecodeJobs, slices);
+    plume::perf::Max(plume::perf::kDecodeQueueMax, slices);
+    wake_.notify_all();
+    Work();  // the caller takes slices too
+    std::unique_lock lock(mutex_);
+    done_.wait(lock, [this] { return remaining_.load(std::memory_order_acquire) == 0; });
+    fn_ = nullptr;
+    return true;
+  }
+
+ private:
+  RowPool() {
+    const uint32_t cores = std::max(1u, std::thread::hardware_concurrency());
+    // Leave the game and render threads their cores: 3 workers on 8 cores, fewer on small CPUs.
+    worker_count_ = cores >= 8 ? 3u : (cores >= 4 ? 2u : 0u);
+    for (uint32_t i = 0; i < worker_count_; ++i)
+      std::thread([this] { Loop(); }).detach();
+  }
+
+  void Work() {
+    for (;;) {
+      const uint32_t index = next_.fetch_add(1, std::memory_order_relaxed);
+      const uint32_t first = index * slice_;
+      if (first >= total_)
+        return;
+      fn_(ctx_, first, std::min(total_, first + slice_));
+      if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard lock(mutex_);
+        done_.notify_all();
+      }
+    }
+  }
+
+  void Loop() {
+    uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock lock(mutex_);
+        wake_.wait(lock, [&] { return generation_ != seen && fn_ != nullptr; });
+        seen = generation_;
+      }
+      Work();
+    }
+  }
+
+  std::mutex busy_;
+  std::mutex mutex_;
+  std::condition_variable wake_, done_;
+  Fn fn_ = nullptr;
+  void *ctx_ = nullptr;
+  uint32_t total_ = 0, slice_ = 1;
+  std::atomic<uint32_t> next_{0}, remaining_{0};
+  uint64_t generation_ = 0;
+  uint32_t worker_count_ = 0;
+};
+
+}  // namespace
+
 // Untiles/copies one subresource (level, slice) into 'dst' rows of host blocks.
 // Tiled rows are copied a run of blocks at a time where the tiling keeps
 // them together, as the game's UntileSurface does.
-void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const LevelSource &src,
-               uint32_t blocks_w, uint32_t blocks_h, uint32_t depth, uint8_t *dst,
-               uint32_t dst_row_pitch, uint32_t dst_slice_pitch) {
-  const uint32_t gbpb = info.guest_block_bytes;
-  const uint32_t hbpb = info.host_block_bytes;
-  const uint32_t bpb_log2 = uint32_t(std::countr_zero(gbpb));
-  const u32 endian = fetch.Endian();
-  const bool is_3d = fetch.Dimension() == TextureDimension::Tex3D;
-  const uint32_t run = is_3d ? 1 : TiledRunBlocks(bpb_log2);
-  // android-port (vc8): the tester profiler's texture time and bytes (BC decoded on the CPU counted apart).
-  const uint64_t perf_t0 = plume::perf::On() ? plume::perf::NowNs() : 0;
+struct ReadLevelJob {
+  const TextureFormatInfo *info;
+  const TextureFetch *fetch;
+  const LevelSource *src;
+  uint32_t blocks_w, blocks_h;
+  uint8_t *dst;
+  uint32_t dst_row_pitch, dst_slice_pitch;
+  uint32_t gbpb, hbpb, bpb_log2, run;
+  u32 endian;
+  bool is_3d;
+};
 
+// Rows [first, last) of the level, counted over every depth slice (row = z * blocks_h + y). Any thread.
+static void ReadLevelRows(void *ctx, uint32_t first, uint32_t last) {
+  const ReadLevelJob &j = *static_cast<const ReadLevelJob *>(ctx);
+  const TextureFormatInfo &info = *j.info;
+  const TextureFetch &fetch = *j.fetch;
+  const LevelSource &src = *j.src;
+  const uint32_t blocks_w = j.blocks_w, gbpb = j.gbpb, run = j.run;
   // android-port (vc8): the row buffer kept per thread (it was a heap allocation per level read).
   thread_local std::vector<uint8_t> row;
   row.resize(size_t(blocks_w) * gbpb);
-  for (uint32_t z = 0; z < depth; ++z) {
-    for (uint32_t y = 0; y < blocks_h; ++y) {
-      const uint32_t sy = y + src.y_blocks;
-      const uint32_t sz = z + src.z_offset;
-      if (fetch.Tiled()) {
-        for (uint32_t x = 0; x < blocks_w;) {
-          const uint32_t sx = x + src.x_blocks;
-          const uint32_t offset =
-              is_3d ? TiledOffset3D(sx, sy, sz, src.pitch_blocks, src.height_blocks, bpb_log2)
-                    : TiledOffset2D(sx, sy, src.pitch_blocks, bpb_log2);
-          const uint32_t count = std::min(run - sx % run, blocks_w - x);
-          std::memcpy(row.data() + size_t(x) * gbpb, src.base + offset, size_t(count) * gbpb);
-          x += count;
-        }
-      } else {
-        const size_t offset = (size_t(sz) * src.height_blocks + sy) * src.pitch_blocks * gbpb +
-                              size_t(src.x_blocks) * gbpb;
-        std::memcpy(row.data(), src.base + offset, row.size());
+  for (uint32_t r = first; r < last; ++r) {
+    const uint32_t z = r / j.blocks_h;
+    const uint32_t y = r % j.blocks_h;
+    const uint32_t sy = y + src.y_blocks;
+    const uint32_t sz = z + src.z_offset;
+    if (fetch.Tiled()) {
+      for (uint32_t x = 0; x < blocks_w;) {
+        const uint32_t sx = x + src.x_blocks;
+        const uint32_t offset =
+            j.is_3d ? TiledOffset3D(sx, sy, sz, src.pitch_blocks, src.height_blocks, j.bpb_log2)
+                    : TiledOffset2D(sx, sy, src.pitch_blocks, j.bpb_log2);
+        const uint32_t count = std::min(run - sx % run, blocks_w - x);
+        std::memcpy(row.data() + size_t(x) * gbpb, src.base + offset, size_t(count) * gbpb);
+        x += count;
       }
-      SwapEndian(endian, row.data(), row.data(), row.size());
-      uint8_t *out = dst + size_t(z) * dst_slice_pitch + size_t(y) * dst_row_pitch;
-      // mk9-nx (2026-10-21): bring-up diagnostic: the first rows of the first tiled reads.
-      if (static uint32_t mk9_rows = 0; fetch.Tiled() && y == 8 && z == 0 && mk9_rows < 12) {
-        ++mk9_rows;
-        uint32_t sum = 0;
-        for (uint8_t b : row)
-          sum += b;
-        RGPU_INFO("[mk9] tiled row: format {} blocks {}x{} pitch {} height {} gbpb {} hbpb {} conv {} sum {} base {:p}",
-                  u32(fetch.Format()), blocks_w, blocks_h, src.pitch_blocks, src.height_blocks, gbpb, hbpb,
-                  int(info.conversion), sum, static_cast<const void *>(src.base));
-      }
-      if (info.conversion == TexelConversion::Copy)
-        std::memcpy(out, row.data(), size_t(blocks_w) * hbpb);
-      else if (info.decoded_blocks)
-        DecodeBlockRow(info.conversion, row.data(), out, blocks_w, dst_row_pitch / info.block_size);
-      else
-        ConvertTexels(info.conversion, row.data(), out, blocks_w);
+    } else {
+      const size_t offset = (size_t(sz) * src.height_blocks + sy) * src.pitch_blocks * gbpb +
+                            size_t(src.x_blocks) * gbpb;
+      std::memcpy(row.data(), src.base + offset, row.size());
     }
+    SwapEndian(j.endian, row.data(), row.data(), row.size());
+    uint8_t *out = j.dst + size_t(z) * j.dst_slice_pitch + size_t(y) * j.dst_row_pitch;
+    if (info.conversion == TexelConversion::Copy)
+      std::memcpy(out, row.data(), size_t(blocks_w) * j.hbpb);
+    else if (info.decoded_blocks)
+      DecodeBlockRow(info.conversion, row.data(), out, blocks_w, j.dst_row_pitch / info.block_size);
+    else
+      ConvertTexels(info.conversion, row.data(), out, blocks_w);
   }
+}
+
+void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const LevelSource &src,
+               uint32_t blocks_w, uint32_t blocks_h, uint32_t depth, uint8_t *dst,
+               uint32_t dst_row_pitch, uint32_t dst_slice_pitch) {
+  ReadLevelJob j;
+  j.info = &info;
+  j.fetch = &fetch;
+  j.src = &src;
+  j.blocks_w = blocks_w;
+  j.blocks_h = blocks_h;
+  j.dst = dst;
+  j.dst_row_pitch = dst_row_pitch;
+  j.dst_slice_pitch = dst_slice_pitch;
+  j.gbpb = info.guest_block_bytes;
+  j.hbpb = info.host_block_bytes;
+  j.bpb_log2 = uint32_t(std::countr_zero(j.gbpb));
+  j.endian = fetch.Endian();
+  j.is_3d = fetch.Dimension() == TextureDimension::Tex3D;
+  j.run = j.is_3d ? 1 : TiledRunBlocks(j.bpb_log2);
+  // android-port (vc8): the tester profiler's texture time and bytes (BC decoded on the CPU counted apart).
+  const uint64_t perf_t0 = plume::perf::On() ? plume::perf::NowNs() : 0;
+  const uint32_t rows = blocks_h * depth;
+  if (blocks_h == 0 || depth == 0 || blocks_w == 0)
+    return;
+  // android-port (tester vc9): a BC level of 256 KB or more of decoded texels (e.g. 256x256 RGBA8) is split in
+  // slices of 16 block rows over the decode pool; smaller ones (and everything that is not decoded) stay serial.
+  const bool parallel = info.decoded_blocks && size_t(dst_slice_pitch) * depth >= (256u << 10) &&
+                        RowPool::Get().Run(rows, 16, &ReadLevelRows, &j);
+  if (!parallel)
+    ReadLevelRows(&j, 0, rows);
   if (perf_t0) {
     const uint64_t ns = plume::perf::NowNs() - perf_t0;
     const uint64_t bytes = uint64_t(dst_slice_pitch) * depth;
@@ -884,6 +1017,31 @@ void ApplyUnlocksLocked() {
   }
 }
 
+// android-port (vc9): the profiler's movie events (perf.txt): the first texture re-uploaded with new contents while a
+// movie plays, and the first frame that binds such a texture for a draw, once per movie.
+extern "C" __attribute__((weak)) void mk9_perf_event_c(const char *line);
+void NoteMovieUpload(HostTexture &t, u32 va, bool tiled) {
+  const uint64_t gen = g_movie_generation.load(std::memory_order_relaxed);
+  t.movie_generation = gen;
+  plume::perf::Add(plume::perf::kMovieUploads);
+  if (g_movie_logged_upload != gen && &mk9_perf_event_c) {
+    g_movie_logged_upload = gen;
+    char line[160];
+    std::snprintf(line, sizeof(line), "movie: first frame texture uploaded (texture %08X, %ux%u, format %u, %s)", va,
+                  t.width, t.height, u32(t.guest_format), tiled ? "tiled" : "linear");
+    mk9_perf_event_c(line);
+  }
+}
+void NoteMovieDraw(HostTexture &t, u32 va) {
+  const uint64_t gen = g_movie_generation.load(std::memory_order_relaxed);
+  if (g_movie_logged_draw != gen && &mk9_perf_event_c) {
+    g_movie_logged_draw = gen;
+    char line[128];
+    std::snprintf(line, sizeof(line), "movie: first draw sampling a movie frame texture (texture %08X)", va);
+    mk9_perf_event_c(line);
+  }
+}
+
 // Linear textures are the CPU-written ones. The GPU reads them when it
 // executes, after the CPU is done with the frame, so an upload reads memory
 // as it is at submission; reading at the draw can catch writes still in
@@ -904,8 +1062,11 @@ void ApplyUnlocksLocked() {
 void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   ApplyUnlocksLocked();
   auto upload = [&](uint64_t hash) {
+    const bool changed = t.uploaded;
     t.content_hash = hash;
     t.uploaded = Upload(t, fetch, true);
+    if (changed && MoviesOpen())
+      NoteMovieUpload(t, t.guest_va, false);  // android-port (vc9)
   };
   const bool verify_due = g_frame - t.verified_frame >= kLinearVerifyFrames;
   // banjo-nx (2026-10-19, render-thread proposal 1): every hash through CheckedHash (the cards).
@@ -936,7 +1097,7 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
     // banjo-nx (2026-10-19, render-thread proposal 1): not uploaded again while the cards prove no page written since
     // the last upload read it (the GPU's copy holds those bytes).
     KnowGuestExtent(fetch, t);
-    if (banjo::renut_gpu::StoreCardsOn() && !banjo::renut_gpu::StoreCardsVerifyOn() &&
+    if (banjo::renut_gpu::StoreCardsOn() && !banjo::renut_gpu::StoreCardsVerifyOn() && !MoviesOpen() &&
         ExtentClean(t, t.read_interval)) {
       banjo::renut_gpu::CountTextureCards(uint64_t(t.sample_sizes[0]) + t.sample_sizes[1], 2);
     } else {
@@ -1348,12 +1509,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (!fetch.Tiled()) {
       RefreshLinearLocked(t, fetch);
     } else {
-      const uint64_t hash = CheckedHash(fetch, t, true);  // banjo-nx (2026-10-19, render-thread proposal 1)
+      // android-port (vc9): every byte while a movie plays (g_movies_open).
+      const bool movie = MoviesOpen();
+      const uint64_t hash = CheckedHash(fetch, t, !movie);  // banjo-nx (2026-10-19, render-thread proposal 1)
       if (!t.uploaded || hash != t.content_hash) {
+        const bool changed = t.uploaded;
         t.content_hash = hash;
         t.uploaded = Upload(t, fetch, false);
+        if (movie && changed)
+          NoteMovieUpload(t, texture_va, true);
       }
     }
+    if (MoviesOpen() && t.movie_generation == g_movie_generation.load(std::memory_order_relaxed))
+      NoteMovieDraw(t, texture_va);
     // banjo-nx (2026-10-19, the colour flash): a texture neither a resolve nor an upload filled is sampled with what
     // its new image's memory held (deko3d does not clear it).
     if (!t.gpu_written && !t.uploaded) {
@@ -1867,3 +2035,13 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
 } // namespace
 
 } // namespace renut::gpu
+
+// android-port (vc9): mk9_movie.cpp, when FFmpeg opens / closes a movie codec (any thread).
+extern "C" void mk9_renut_movie_open() {
+  ::renut::gpu::g_movie_generation.fetch_add(1, std::memory_order_relaxed);
+  ::renut::gpu::g_movies_open.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" void mk9_renut_movie_close() {
+  if (::renut::gpu::g_movies_open.fetch_sub(1, std::memory_order_relaxed) <= 0)
+    ::renut::gpu::g_movies_open.store(0, std::memory_order_relaxed);
+}

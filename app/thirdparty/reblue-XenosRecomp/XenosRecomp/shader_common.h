@@ -137,7 +137,16 @@ struct RenutUboShared { uint4 v[RENUT_SHARED_VECTORS]; };
 // renders in.
 #define g_PixelOrigin              RENUT_SHARED_FLOAT2(1344)
 #define g_AlphaThreshold           RENUT_SHARED_FLOAT(552)
+#if defined(__spirv__) && !defined(BANJO_DEKO3D)
+// android-port (2026-11-29, tester vc9; Mali): the alpha test's function as specialization constant 903 (+1), set by
+// the renderer from PipelineKey::alpha_func (banjo_deko3d_alpha_spec, on in the Android defaults); 0 = read at run
+// time (the generic pipelines). Specialised to 7 (always), the driver drops the compare and the discard, so the pixel
+// shader no longer "may discard": Mali keeps early depth/stencil testing and forward pixel kill for opaque draws.
+[[vk::constant_id(903)]] const uint g_renutAlphaFuncSpec = 0;
+#define g_AlphaTestFunc            (g_renutAlphaFuncSpec != 0u ? g_renutAlphaFuncSpec - 1u : RENUT_SHARED_UINT(556))
+#else
 #define g_AlphaTestFunc            RENUT_SHARED_UINT(556)
+#endif
 #define g_VertexFetchDataAddress   RENUT_SHARED_UINT64(560)
 #define g_VertexFetchSlot(i)       RENUT_SHARED_UINT(576 + (i)*4)
 // banjo-nx (package 27): 972 (was padding), the byte size of the draw's fetch data from g_VertexFetchDataAddress: the

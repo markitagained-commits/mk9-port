@@ -44,6 +44,18 @@ enum Counter : uint32_t {
   kGameWaitNs,            // game thread waiting for the render thread (Swap, fences)
   kMovieFrames,           // cutscene frames decoded (mk9_movie.cpp)
   kMovieDecodeNs,
+  // android-port (tester vc9): render passes and their attachments' load / store ops (plume_vulkan.cpp beginPassNow).
+  kRenderPasses,          // vkCmdBeginRenderPass
+  kLoadOpsLoad,           // attachments read from memory at the pass start (LOAD)
+  kLoadOpsClear,          // started with LOAD_OP_CLEAR (a folded full clear or a discarded colour target)
+  kLoadOpsDontCare,       // started with DONT_CARE (a discarded depth target)
+  kStoreOpsStore,         // attachments written back at the pass end (STORE)
+  kClearsFolded,          // full-target clears that became a load op instead of vkCmdClearAttachments
+  kPassBreaksAvoided,     // setFramebuffer of the bound framebuffer, read-only no-op barriers: the pass stayed open
+  kDescriptorSetBindsSkipped,  // binds of what was bound already (not sent)
+  kDecodeJobs,            // BC decode slices run on the worker pool (format.cpp)
+  kDecodeQueueMax,        //   the deepest the pool's queue got (max)
+  kMovieUploads,          // cutscene frames uploaded to their guest texture (mk9_movie.cpp)
   kCounterCount
 };
 

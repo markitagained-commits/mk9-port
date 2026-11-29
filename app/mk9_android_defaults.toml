@@ -35,3 +35,9 @@ banjo_renut_pipeline_cache = true
 
 # The on-screen pad: shown while no controller is connected.
 touch_controls = "auto"
+
+# android-port (tester vc9, Mali): the alpha test's function is a specialization constant of each pipeline (903; see
+# shader_common.h g_renutAlphaFuncSpec). A draw without the alpha test then has no discard in its pixel shader, so the
+# GPU keeps early depth testing and forward pixel kill. Draws use the generic pipeline (function read at run time)
+# until their specialised one is built on a worker thread.
+banjo_deko3d_alpha_spec = true

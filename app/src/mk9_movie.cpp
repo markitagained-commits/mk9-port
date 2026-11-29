@@ -269,6 +269,9 @@ bool FeedOne(PPCContext& ctx, uint8_t* base, Decoder& d) {
 
 }  // namespace
 
+extern "C" void mk9_renut_movie_open();   // renut_engine/gpu/render/textures.cpp (android-port, vc9)
+extern "C" void mk9_renut_movie_close();
+
 REX_EXTERN(__imp__sub_82D255C0);
 REX_HOOK_RAW(sub_82D255C0) {  // Init
   static std::atomic<int> n{0};
@@ -333,6 +336,7 @@ REX_HOOK_RAW(sub_82D255C0) {  // Init
   St32(base, table + 32, d->state);
   REXLOG_INFO("[movie] {:08X}: {} {}x{} ({} bytes of private data) decoded by FFmpeg", table, codec->name, width, height,
               extra_n);
+  mk9_renut_movie_open();  // android-port (vc9): textures.cpp re-checks every byte while a movie plays
   mk9::perf::Event("movie codec %08X: %s %ux%u opened, decoded by FFmpeg", table, codec->name, width, height);
   if (Trace(n))
     REXLOG_INFO("[movie] Init({:08X} media {:08X} cb {:08X} ctx {:08X} player {:08X}) state {:08X} handle {}", table,
@@ -452,6 +456,7 @@ REX_HOOK_RAW(sub_82D25280) {  // Close
     return;
   }
   REXLOG_INFO("[movie] {:08X}: closed after {} frames in, {} out", table, d->frames_in, d->frames_out);
+  mk9_renut_movie_close();  // android-port (vc9)
   mk9::perf::Event("movie codec %08X: closed after %llu frames in, %llu out", table,
                    (unsigned long long)d->frames_in, (unsigned long long)d->frames_out);
   CallGuest(ctx, base, kPlayerUnregister, {d->player, Ld32(base, d->state + 4232)});

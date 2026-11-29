@@ -101,6 +101,10 @@ namespace plume {
         VmaAllocationInfo allocationInfo = {};
         RenderTextureLayout textureLayout = RenderTextureLayout::UNKNOWN;
         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
+        // android-port (tester vc9, Mali tile bandwidth): discardTexture() marked the contents as not needed; the next
+        // render pass that has this texture as an attachment starts it with LOAD_OP_CLEAR (colour, to 0) or
+        // LOAD_OP_DONT_CARE (depth/stencil) instead of reading it from memory. Cleared when that pass begins.
+        mutable bool contentsDiscarded = false;
         bool ownership = false;
         RenderTextureDesc desc;
 
@@ -226,6 +230,9 @@ namespace plume {
         VulkanDescriptorSetLayout *setLayout = nullptr;
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         VulkanDevice *device = nullptr;
+        // android-port (tester vc9): bumped by every write, so a command list's redundant-bind filter rebinds a set
+        // whose descriptors changed since it was bound (drivers that read the set at bind time see the new ones).
+        uint64_t writeGeneration = 0;
 
         VulkanDescriptorSet(VulkanDevice *device, const RenderDescriptorSetDesc &desc);
         ~VulkanDescriptorSet() override;
@@ -300,6 +307,16 @@ namespace plume {
         bool depthAttachmentReadOnly = false;
         uint32_t width = 0;
         uint32_t height = 0;
+        // android-port (tester vc9, Mali tile bandwidth): render passes compatible with renderPass that differ only in
+        // their load ops (2 bits an attachment: 0 LOAD, 1 CLEAR, 2 DONT_CARE; colours 0-7, depth 16, stencil 18),
+        // made on first use. renderPass itself is key 0 (everything loaded and stored, as before).
+        std::vector<VkAttachmentDescription> attachmentDescs;
+        std::vector<VkAttachmentReference> colorRefs;
+        VkAttachmentReference depthRef = {};
+        bool hasDepth = false;
+        bool depthHasStencil = false;
+        mutable std::vector<std::pair<uint32_t, VkRenderPass>> passVariants;
+        VkRenderPass getRenderPass(uint32_t loadKey) const;
 
         VulkanFramebuffer(VulkanDevice *device, const RenderFramebufferDesc &desc);
         ~VulkanFramebuffer() override;
@@ -351,6 +368,23 @@ namespace plume {
         bool scissorBound = false;
         float boundDepthBias[3] = {};
         bool depthBiasBound = false;
+        // android-port (tester vc9): redundant descriptor set binds filtered (per bind point: graphics 0, compute 1).
+        static constexpr uint32_t MaxCachedSets = 8;
+        static constexpr uint32_t MaxCachedDynamicOffsets = 4;
+        struct BoundSet {
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            uint64_t generation = 0;
+            uint32_t dynamicCount = 0;
+            uint32_t dynamicOffsets[MaxCachedDynamicOffsets] = {};
+        };
+        BoundSet boundSets[2][MaxCachedSets];
+        bool bindSetFiltered(uint32_t point, const VulkanPipelineLayout *layout, const struct VulkanDescriptorSet *set, uint32_t setIndex, const uint32_t *dynamicOffsets, uint32_t dynamicCount);
+        // android-port (tester vc9, Mali tile bandwidth): full-target clears recorded before the pass begins become
+        // its load ops (VulkanFramebuffer::getRenderPass key) instead of a LOAD plus vkCmdClearAttachments.
+        uint32_t pendingLoadKey = 0;
+        VkClearValue pendingClears[9] = {};
+        void beginPassNow();
 
         // Scratch storage for the hot paths (instead of thread_local vectors, which cost a TLS
         // lookup per access; a command list is only recorded by one thread at a time).

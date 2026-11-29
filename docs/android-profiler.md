@@ -17,13 +17,19 @@ forces it on or off; `mk9_perf_sample_hz` (default 200, 0 = off) sets the sample
   - time blocked in vkAcquireNextImageKHR, vkQueuePresentKHR, the 60 fps pacing sleep and GPU fence waits;
   - per frame: Vulkan draws, pipeline binds (and set calls), descriptor writes, descriptor set binds, submits, buffer
     copies, texture copies, render-thread work items;
+  - (vc9) passes: render passes a frame, attachments loaded / cleared / don't-care / stored a frame (tile memory
+    traffic on Mali: every "loaded" is a full read of that target from memory, every "stored" a full write), clears
+    folded into load ops, pass breaks avoided (same framebuffer again, read-only no-op barriers) and descriptor set
+    binds skipped as redundant;
+  - (vc9) decode pool: BC decode slices run on the worker threads and the deepest queue of the window;
   - texture uploads, CPU untile/convert MB and ms, of it BC decoded on the CPU (devices without BC: Mali);
   - pipelines created (any thread) with total and longest ms (shader stutter), lookups and memo misses, the pipeline
     cache size loaded at start;
-  - cutscene frames decoded by FFmpeg and their time;
+  - cutscene frames decoded by FFmpeg and their time, and (vc9) frames uploaded to their texture;
   - memory: RSS, live GPU buffer / image allocations;
   - CPU clocks and thermal zones when /sys allows it, Android's thermal status and the battery temperature.
-  Events as they happen (sampler start, first game frame / present, movie file opens and codec open/close, pipeline
+  Events as they happen ((vc9) "movie: first frame texture uploaded" and "movie: first draw sampling a movie frame
+  texture" once per movie; sampler start, first game frame / present, movie file opens and codec open/close, pipeline
   cache saves), and a run summary when the game is closed.
 - `perf_samples.txt`: a 200 Hz CPU-time sampler (SIGPROF on per-thread CPU clocks) of the game and render threads.
   Lines: `count  percent  thread  pc|caller  module  offset`. Rewritten every 30 s, when the app goes to the background

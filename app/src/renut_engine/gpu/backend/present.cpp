@@ -675,6 +675,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
 
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
+  // android-port (tester vc9, Mali): the back buffer's old contents are never needed (the clear or the scan-out
+  // writes every pixel), so its pass starts with LOAD_OP_CLEAR instead of reading 2340x1080 pixels back from memory
+  // (plume_vulkan.cpp discardTexture; the letterbox clear below folds into the same load op).
+  cmd->discardTexture(back);
   cmd->setFramebuffer(back_fb);
   const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
   // Letterbox bars (and the whole output when there is no guest image). banjo-nx (2026-10-19, GPU): not when the
