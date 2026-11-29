@@ -21,6 +21,7 @@
 #include <plume_render_interface.h>
 
 #include "renut_engine/gpu/d3d/d3d.h"
+#include "renut_engine/gpu/backend/backend.h"  // android-port: IsVulkan (MergedConstantsSet)
 #include "renut_engine/gpu/backend/video.h"
 
 struct ShaderCacheEntry;
@@ -44,6 +45,11 @@ struct DrawPushConstants {
 constexpr uint32_t kVertexConstantsSet = 5;
 constexpr uint32_t kPixelConstantsSet = 6;
 constexpr uint32_t kSharedConstantsSet = 7;
+// android-port (2026-11-29): on the Vulkan backend the three uniform buffers are bindings 0-2 of ONE set (set 5),
+// so the draw layout has 6 sets instead of 8 (Mali-G68: maxBoundDescriptorSets 7; the shaders' bindings are in
+// XenosRecomp/shader_common.h). deko3d keeps sets 5-7 (its shaders and plume_deko3d map them that way).
+constexpr uint32_t kMergedConstantsSet = 5;
+inline bool MergedConstantsSet() { return IsVulkan(); }
 
 bool BuildDrawLayout(VideoState &s);
 

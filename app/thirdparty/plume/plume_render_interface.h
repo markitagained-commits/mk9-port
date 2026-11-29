@@ -158,6 +158,9 @@ namespace plume {
 
         // Only valid if displayTiming is enabled in capabilities.
         virtual uint32_t getRefreshRate() const = 0;
+        // android-port (2026-11-29): the format of the swap chain's images, which can differ from the one asked for
+        // (Android surfaces offer R8G8B8A8 but not B8G8R8A8). UNKNOWN when the backend does not say.
+        virtual RenderFormat getFormat() const { return RenderFormat::UNKNOWN; }
     };
 
     struct RenderFramebuffer {

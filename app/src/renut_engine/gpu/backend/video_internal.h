@@ -24,6 +24,10 @@ bool BuildSwapChainTargets(VideoState &s);
 // the Thorhax intro).
 bool CreateSwapChainLocked(VideoState &s);
 
+// android-port (2026-11-29): the format of the swap chain's images (what the present pipeline, the overlay and the
+// frame capture render to): the swap chain's own when it says, else the one asked for (B8G8R8A8_UNORM).
+plume::RenderFormat SwapChainFormat(const VideoState &s);
+
 // Frees everything retired into 'slot' and rewinds its upload ring. Only once
 // the slot's fence has been waited.
 void DrainSlot(VideoState &s, uint32_t slot);

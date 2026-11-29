@@ -76,8 +76,10 @@ void UploadRing::Reset() {
   // banjo-nx: banjo_renut_memory_policy's trim interval (kTrimResets without it).
   if (++window_resets_ >= banjo::renut_gpu::UploadTrimResets(kTrimResets, kFramesInFlight)) {
     // A large chunk made for one big allocation goes too; the first one stays.
-    if (chunks_.size() > window_chunks_)
+    if (chunks_.size() > window_chunks_) {
+      merged_sets_.clear();  // android-port: they may point at a chunk released here
       chunks_.resize(std::max<size_t>(window_chunks_, 1));
+    }
     window_chunks_ = 1;
     window_resets_ = 0;
   }
@@ -114,6 +116,32 @@ void UploadRing::HandOff(std::vector<Range> &out) {
       chunk.published = chunk.written;
     }
   }
+}
+
+plume::RenderDescriptorSet *UploadRing::ConstantsSet(const UploadAllocation &vs, const UploadAllocation &ps,
+                                                     const UploadAllocation &sc) {
+  const plume::RenderBuffer *key[3] = {vs.ref.ref, ps.ref.ref, sc.ref.ref};
+  for (MergedSet &m : merged_sets_) {
+    if (m.buffers[0] == key[0] && m.buffers[1] == key[1] && m.buffers[2] == key[2])
+      return m.set.get();
+  }
+  plume::RenderDescriptorSetBuilder builder;
+  builder.begin();
+  builder.addConstantBufferDynamic(0);
+  builder.addConstantBufferDynamic(1);
+  builder.addConstantBufferDynamic(2);
+  builder.end();
+  std::unique_ptr<plume::RenderDescriptorSet> set = builder.create(device_);
+  if (!set) {
+    RGPU_ERROR("Upload ring '{}': merged constants descriptor set failed", name_);
+    return nullptr;
+  }
+  set->setBuffer(0, key[0], kFloatConstantsUboBytes);
+  set->setBuffer(1, key[1], kFloatConstantsUboBytes);
+  set->setBuffer(2, key[2], kSharedConstantsUboBytes);
+  MergedSet m{{key[0], key[1], key[2]}, std::move(set)};
+  merged_sets_.push_back(std::move(m));
+  return merged_sets_.back().set.get();
 }
 
 uint64_t UploadRing::Bytes() const {

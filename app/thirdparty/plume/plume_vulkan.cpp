@@ -2607,9 +2607,28 @@ namespace plume {
             }
         }
 
+        // android-port (2026-11-29, Galaxy A16 / Mali-G68 runs 2-4): Android surfaces list R8G8B8A8 (and others) but
+        // not B8G8R8A8, the format the renderer asks for. This used to return here with pickedSurfaceFormat left
+        // UNDEFINED, and resize() then created a format 0 swapchain (the driver crashed; the guard rewrote it to 37),
+        // while the swap chain textures (and so their framebuffers' render passes) said B8G8R8A8: invalid. Now the
+        // best 8-bit UNORM surface format is picked instead, and getFormat() tells the renderer which one it got.
         if (compatibleSurfaceFormats.empty()) {
-            fprintf(stderr, "No compatible surface formats were found.\n");
-            return;
+            static const VkFormat kFallbacks[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB };
+            for (VkFormat want : kFallbacks) {
+                for (uint32_t i = 0; i < surfaceFormatCount && compatibleSurfaceFormats.empty(); i++) {
+                    if (surfaceFormats[i].format == want && surfaceFormats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                        compatibleSurfaceFormats.emplace_back(surfaceFormats[i]);
+                    }
+                }
+            }
+            if (compatibleSurfaceFormats.empty() && surfaceFormatCount > 0 && surfaceFormats[0].format != VK_FORMAT_UNDEFINED) {
+                compatibleSurfaceFormats.emplace_back(surfaceFormats[0]);
+            }
+            if (compatibleSurfaceFormats.empty()) {
+                fprintf(stderr, "No compatible surface formats were found.\n");
+                return;
+            }
+            fprintf(stderr, "Swap chain: format %d is not offered by the surface; using %d.\n", int(requestedFormat), int(compatibleSurfaceFormats[0].format));
         }
 
         // Pick the preferred color space, if not available, pick whatever first shows up on the list.
@@ -2622,6 +2641,12 @@ namespace plume {
 
         if (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED) {
             pickedSurfaceFormat = compatibleSurfaceFormats[0];
+        }
+
+        switch (pickedSurfaceFormat.format) {  // android-port
+        case VK_FORMAT_R8G8B8A8_UNORM: pickedRenderFormat = RenderFormat::R8G8B8A8_UNORM; break;
+        case VK_FORMAT_B8G8R8A8_UNORM: pickedRenderFormat = RenderFormat::B8G8R8A8_UNORM; break;
+        default: pickedRenderFormat = (pickedSurfaceFormat.format == requestedFormat) ? desc.format : RenderFormat::UNKNOWN; break;
         }
 
         // Sets the required presentation mode.
@@ -2880,7 +2905,7 @@ namespace plume {
         for (uint32_t i = 0; i < desc.textureCount; i++) {
             textures[i] = VulkanTexture(commandQueue->device, images[i]);
             textures[i].desc.dimension = RenderTextureDimension::TEXTURE_2D;
-            textures[i].desc.format = desc.format;
+            textures[i].desc.format = (pickedRenderFormat != RenderFormat::UNKNOWN) ? pickedRenderFormat : desc.format;  // android-port
             textures[i].desc.width = width;
             textures[i].desc.height = height;
             textures[i].desc.depth = 1;

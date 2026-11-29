@@ -56,7 +56,7 @@ public class SetupActivity extends Activity {
 
     private static final int PICK_ISO = 1;
     private static final int PICK_FOLDER = 2;
-    private static final String PREFS = "setup";
+    static final String PREFS = "setup";
 
     private File dataDir;
     private File gameRoot;
@@ -71,6 +71,8 @@ public class SetupActivity extends Activity {
     private Button settings;
     private Button gameFiles;
     private Button crashReport;
+    private Button vkHooks;
+    private Button vkValidation;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private volatile boolean busy;
@@ -85,12 +87,25 @@ public class SetupActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         dataDir = getExternalFilesDir(null);
         gameRoot = new File(dataDir, "game_root");
+        Guard.stage(this, "setup", "app started, data " + dataDir);
+        new Thread(() -> Guard.probeGpu(this), "mk9-gpu-probe").start();
         buildUi();
         setStatus("Checking the game files...");
         setButtons(false);
         new Thread(() -> {
             final List<String> problems = checkInstalled();
             final boolean marker = new File(dataDir, "cache/setup_needed.txt").exists();
+            // Which game files this launch uses (own game_root first, every launch), kept in prefs and the stage log.
+            if (GameFiles.hasXex(gameRoot)) {
+                GameFiles.remember(this, problems.isEmpty() ? "game_root" : "game_root(incomplete:" + problems.size() + ")",
+                        gameRoot.getPath());
+            } else if (GameFiles.oldAppRoot(this) != null) {
+                GameFiles.remember(this, "old-app-game_root(readable, not used by the game)", GameFiles.OLD_APP_ROOT);
+            } else if (GameFiles.savedTree(this) != null) {
+                GameFiles.remember(this, "saved-folder(copy needed: Resume)", GameFiles.savedTree(this).toString());
+            } else {
+                GameFiles.remember(this, "none", gameRoot.getPath());
+            }
             ui.post(() -> {
                 if (problems.isEmpty() && !marker) {
                     showHome();
@@ -103,6 +118,10 @@ public class SetupActivity extends Activity {
 
     private void startGame() {
         new File(dataDir, "cache/setup_needed.txt").delete();
+        // Before the game reads mk9.toml: Mali-safe Vulkan keys and the 3 GB limits (Guard.applySafetyKeys).
+        String keys = Guard.applySafetyKeys(this);
+        Guard.stage(this, "iso_check", "play pressed; files " + (GameFiles.hasXex(gameRoot) ? "present" : "MISSING")
+                + (keys.isEmpty() ? "" : "; mk9.toml set " + keys));
         // By name: MK9Activity extends SDL's SDLActivity (fetched sources), so this file compiles on its own in CI.
         startActivity(new Intent().setClassName(this, "com.markita.mk9.MK9Activity"));
         // Not finished: the game runs in its own process (":game"), and if it dies this screen comes back and shows
@@ -117,7 +136,7 @@ public class SetupActivity extends Activity {
         }
         new Thread(() -> {
             if (CrashReport.lastRunCrashed(this)) {
-                ui.post(() -> startActivity(new Intent(this, CrashReportActivity.class)));
+                ui.post(() -> CrashReportDialog.show(this, false));
             }
         }, "mk9-crash-check").start();
     }
@@ -160,6 +179,11 @@ public class SetupActivity extends Activity {
         String saved = prefs().getString("source", null);
         resume.setVisibility(saved != null ? View.VISIBLE : View.GONE);
         setButtons(true);
+        // Launch test: Play stays available without the game files, so the stage log shows where the real Play path
+        // stops (expected: at game boot, without default.xex).
+        play.setText("Try Play anyway (test, writes logs)");
+        play.setVisibility(View.VISIBLE);
+        if (crashReport != null) crashReport.setVisibility(View.VISIBLE);
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -568,6 +592,14 @@ public class SetupActivity extends Activity {
         return b;
     }
 
+    private void updateTesterButtons() {
+        int m = Guard.vulkanHooks(this);
+        vkHooks.setText("Tester: Vulkan hooks " + Guard.HOOK_MODES[m] + (m == 2 ? " (all fixes + logging)"
+                : m == 1 ? " (swapchain format fix only)" : " (crash log only)"));
+        vkValidation.setText("Tester: Validation layer " + (Guard.validationLayer(this) ? "ON (slow)" : "off")
+                + (m == 0 && Guard.validationLayer(this) ? " (needs hooks Minimal/Full)" : ""));
+    }
+
     private void buildUi() {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -612,10 +644,26 @@ public class SetupActivity extends Activity {
         col.addView(cancel);
         col.addView(settings);
         col.addView(gameFiles);
-        crashReport = button("Last crash report", v -> startActivity(new Intent(this, CrashReportActivity.class)
-                .putExtra(CrashReportActivity.EXTRA_VIEW_ONLY, true)));
+        crashReport = button("Last crash report / logs", v -> CrashReportDialog.show(this, true));
         crashReport.setVisibility(View.GONE);
         col.addView(crashReport);
+        // Tester (build 4): Vulkan hook mode and the Khronos validation layer, persisted for the next Play.
+        vkHooks = button("", v -> {
+            SharedPreferences p = getSharedPreferences("mk9guard", MODE_PRIVATE);
+            int m = (Guard.vulkanHooks(this) + 2) % 3;  // Full -> Minimal -> Off -> Full
+            p.edit().putInt(Guard.PREF_VK_HOOKS, m).apply();
+            updateTesterButtons();
+        });
+        vkValidation = button("", v -> {
+            SharedPreferences p = getSharedPreferences("mk9guard", MODE_PRIVATE);
+            p.edit().putBoolean(Guard.PREF_VK_VALIDATION, !Guard.validationLayer(this)).apply();
+            updateTesterButtons();
+        });
+        vkHooks.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        vkValidation.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        col.addView(vkHooks);
+        col.addView(vkValidation);
+        updateTesterButtons();
 
         TextView note = new TextView(this);
         note.setText("Files go to Android/data/com.markita.mk9/files/game_root. No storage permission is used: you "

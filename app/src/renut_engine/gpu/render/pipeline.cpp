@@ -1025,7 +1025,20 @@ bool BuildDrawLayout(VideoState &s) {
   constants.begin();
   constants.addConstantBufferDynamic(0);
   constants.end();
-  if (UsesVulkanBindings()) {  // banjo-nx: and deko3d
+  plume::RenderDescriptorSetBuilder merged;  // android-port: the three uniform buffers in one set (set 5)
+  merged.begin();
+  merged.addConstantBufferDynamic(0);
+  merged.addConstantBufferDynamic(1);
+  merged.addConstantBufferDynamic(2);
+  merged.end();
+  if (UsesVulkanBindings() && MergedConstantsSet()) {
+    // android-port (2026-11-29): set 5 = vertex constants (binding 0), pixel constants (1), SharedConstants (2):
+    // 6 sets in all, within the maxBoundDescriptorSets of every Vulkan device the port targets (Mali-G68: 7).
+    layout.addDescriptorSet(merged);
+    layout.addPushConstant(0, 4, sizeof(DrawPushConstants),
+                           plume::RenderShaderStageFlag::VERTEX | plume::RenderShaderStageFlag::GEOMETRY |
+                               plume::RenderShaderStageFlag::PIXEL);
+  } else if (UsesVulkanBindings()) {  // banjo-nx: and deko3d
     // banjo-nx: the guest shaders' constants (sets 5-7, kVertexConstantsSet...).
     layout.addDescriptorSet(constants);
     layout.addDescriptorSet(constants);
@@ -1042,6 +1055,9 @@ bool BuildDrawLayout(VideoState &s) {
     layout.addRootDescriptor(0, 6, plume::RenderRootDescriptorType::UNORDERED_ACCESS);
   }
   layout.end();
+  // android-port: plume's builder does not check the device limit; say so here instead of in the driver.
+  RGPU_INFO("Draw pipeline layout: {} descriptor sets{}", UsesVulkanBindings() ? (MergedConstantsSet() ? 6 : 8) : 5,
+            UsesVulkanBindings() && !MergedConstantsSet() ? " (needs maxBoundDescriptorSets >= 8)" : "");
   s.draw_layout = layout.create(s.device.get());
   if (!s.draw_layout) {
     RGPU_ERROR("Draw pipeline layout creation failed");

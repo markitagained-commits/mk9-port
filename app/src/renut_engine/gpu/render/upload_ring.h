@@ -73,6 +73,10 @@ public:
   }
   UploadAllocation Upload(const void *data, uint64_t size, uint64_t alignment = 256);
   uint64_t Bytes() const;
+  // android-port (2026-11-29): the descriptor set of the merged constants set (set 5, bindings 0-2: vertex float
+  // constants, pixel float constants, SharedConstants; render/pipeline.h MergedConstantsSet) over the chunks the three
+  // allocations are in, made once per combination of chunks (almost always one chunk) and dropped with the chunks.
+  plume::RenderDescriptorSet *ConstantsSet(const UploadAllocation &vs, const UploadAllocation &ps, const UploadAllocation &sc);
 
 private:
   struct Chunk {
@@ -91,6 +95,12 @@ private:
   bool constant_sets_ = false;
   bool host_cached_ = false;
   std::vector<Chunk> chunks_;
+  // android-port: merged constants sets by (vs, ps, sc) chunk buffer; declared after chunks_ so they go first.
+  struct MergedSet {
+    const plume::RenderBuffer *buffers[3];
+    std::unique_ptr<plume::RenderDescriptorSet> set;
+  };
+  std::vector<MergedSet> merged_sets_;
   size_t current_ = 0;
   uint64_t offset_ = 0;
   // The most chunks a frame used since the last trim, and the resets since.

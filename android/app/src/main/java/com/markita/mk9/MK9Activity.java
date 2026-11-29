@@ -44,10 +44,16 @@ public class MK9Activity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        // Before SDL loads libmain.so: a failure from here on is reported on the next start (CrashReport.java).
+        // Before SDL loads libmain.so: the crash guard first (libmk9guard.so), then the marker and logcat capture.
+        Guard.install(this);
+        Guard.stage(this, "sdl_init", "loading libmain.so");
         CrashReport.gameStarting(this);
+        overlayHandler.postDelayed(firstFrame, 2000);
         overlayHandler.postDelayed(keepLogcat, 10000);
         super.onCreate(savedInstanceState);
+        // libmain.so is loaded now and SDL_main has not run yet: route its Vulkan swapchain creation through the
+        // guard (Mali-G68 / Android 17 crashed in vkCreateSwapchainKHR on a format gralloc cannot back).
+        Guard.hookVulkan(this);
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // Draw under the camera cut-out: the whole panel is the game.
@@ -87,6 +93,16 @@ public class MK9Activity extends SDLActivity {
         }
     }
 
+    // first_frame: the game reports presented frames (nativeGameFps, src/mk9_android_jni.cpp).
+    private final Runnable firstFrame = new Runnable() {
+        @Override public void run() {
+            float fps = 0;
+            try { fps = nativeGameFps(); } catch (Throwable ignored) { }
+            if (fps > 0) Guard.stage(MK9Activity.this, "first_frame", String.format(java.util.Locale.ROOT, "%.0f fps", fps));
+            else overlayHandler.postDelayed(this, 1000);
+        }
+    };
+
     private final Runnable keepLogcat = new Runnable() {
         @Override public void run() {
             CrashReport.keepLogcat(MK9Activity.this);
@@ -97,6 +113,7 @@ public class MK9Activity extends SDLActivity {
     @Override
     protected void onDestroy() {
         overlayHandler.removeCallbacks(keepLogcat);
+        overlayHandler.removeCallbacks(firstFrame);
         boolean finishing = isFinishing();
         if (finishing) {
             CrashReport.gameEnded(this);

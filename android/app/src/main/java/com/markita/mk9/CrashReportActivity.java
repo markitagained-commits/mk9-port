@@ -1,6 +1,7 @@
 // android-port (2026-11-28): "Last run crashed" screen (main process). Shows the report CrashReport.build() wrote to
-// files/logs/crash_report.txt; Copy puts it on the clipboard, Share sends it as text plus the full file as an
-// attachment (LogProvider), so it can be pasted or attached in a chat without a PC.
+// files/logs/crash_report.txt; Copy puts a short summary on the clipboard, Share sends all the logs as one zip
+// (LogProvider), Save to Downloads writes the same zip to Downloads (MediaStore), so it can be attached in a chat
+// without a PC. 2026-11-29: no more big EXTRA_TEXT (TransactionTooLargeException on a 614 KB report).
 package com.markita.mk9;
 
 import android.app.Activity;
@@ -10,7 +11,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,8 +25,8 @@ import android.widget.Toast;
 
 public class CrashReportActivity extends Activity {
     static final String EXTRA_VIEW_ONLY = "view_only";
-    /** Clipboard and EXTRA_TEXT go through a binder transaction (about 1 MB for everything): keep them well under. */
-    private static final int SHARE_TEXT_MAX = 200 * 1024;
+    /** Clipboard text goes through a binder transaction (about 1 MB for the whole process): keep it small. */
+    private static final int COPY_TEXT_MAX = 64 * 1024;
 
     private String report = "";
     private TextView text;
@@ -48,8 +48,8 @@ public class CrashReportActivity extends Activity {
         col.addView(title);
 
         TextView hint = new TextView(this);
-        hint.setText("Tap Copy and paste it into the chat, or Share and pick the chat app (it attaches the full "
-                + "report file).");
+        hint.setText("Share and pick the chat app (it attaches all the logs as one zip), or Save to Downloads and "
+                + "upload the zip from there.");
         hint.setTextColor(Color.rgb(200, 200, 200));
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         col.addView(hint);
@@ -58,6 +58,7 @@ public class CrashReportActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.addView(button("Copy", v -> copy()));
         row.addView(button("Share", v -> share()));
+        row.addView(button("Save to Downloads", v -> save()));
         row.addView(button("Back", v -> finish()));
         col.addView(row);
 
@@ -91,16 +92,15 @@ public class CrashReportActivity extends Activity {
         }, "mk9-crash-report").start();
     }
 
-    private String shareText() {
-        if (report.length() <= SHARE_TEXT_MAX) return report;
-        return report.substring(0, SHARE_TEXT_MAX - 2000) + "\n[... cut here; the attached crash_report.txt has "
-                + "everything]\n";
+    private String copyText() {
+        if (report.length() <= COPY_TEXT_MAX) return report;
+        return report.substring(0, COPY_TEXT_MAX - 200) + "\n[... cut here; Share or Save to Downloads has everything]\n";
     }
 
     private void copy() {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         try {
-            cm.setPrimaryClip(ClipData.newPlainText("MK9 crash report", shareText()));
+            cm.setPrimaryClip(ClipData.newPlainText("MK9 crash report", copyText()));
             Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
             Toast.makeText(this, "Copy failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
@@ -108,20 +108,18 @@ public class CrashReportActivity extends Activity {
     }
 
     private void share() {
-        Intent send = new Intent(Intent.ACTION_SEND);
-        send.setType("text/plain");
-        send.putExtra(Intent.EXTRA_SUBJECT, "MK9 crash report");
-        String t = shareText();
-        if (t.length() > 60000) t = t.substring(0, 60000) + "\n[... full report attached]\n";
-        send.putExtra(Intent.EXTRA_TEXT, t);
-        Uri uri = Uri.parse("content://" + LogProvider.AUTHORITY + "/crash_report.txt");
-        send.putExtra(Intent.EXTRA_STREAM, uri);
-        send.setClipData(ClipData.newRawUri("crash_report.txt", uri));
-        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
-            startActivity(Intent.createChooser(send, "Share the crash report"));
-        } catch (Throwable e) {
-            Toast.makeText(this, "Share failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            CrashReport.share(this, report);
+        } catch (Throwable t) {
+            CrashReport.toast(this, "Share failed: " + t);
+        }
+    }
+
+    private void save() {
+        try {
+            CrashReport.saveToDownloads(this, report);
+        } catch (Throwable t) {
+            CrashReport.toast(this, "Save failed: " + t);
         }
     }
 

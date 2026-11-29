@@ -360,6 +360,22 @@ void BindConstantSet(plume::RenderCommandList *cmd, uint32_t set_index, plume::R
   g_bound.constant_offsets[slot] = offset32;
 }
 
+// android-port (2026-11-29): the merged constants set (render/pipeline.h MergedConstantsSet), bound with its three
+// dynamic offsets unless the same set is bound with the same offsets. Uses g_bound.constant_sets[0] / offsets[0..2].
+void BindMergedConstantSet(plume::RenderCommandList *cmd, plume::RenderDescriptorSet *set, uint64_t vs_offset,
+                           uint64_t ps_offset, uint64_t sc_offset) {
+  if (!set)
+    return;  // UploadRing::ConstantsSet logged it
+  const uint32_t offsets[3] = {uint32_t(vs_offset), uint32_t(ps_offset), uint32_t(sc_offset)};
+  if (g_bound.constant_sets[0] == set && g_bound.constant_offsets[0] == offsets[0] &&
+      g_bound.constant_offsets[1] == offsets[1] && g_bound.constant_offsets[2] == offsets[2])
+    return;
+  cmd->setGraphicsDescriptorSetDynamic(set, kMergedConstantsSet, offsets, 3);
+  g_bound.constant_sets[0] = set;
+  g_bound.constant_sets[1] = g_bound.constant_sets[2] = nullptr;
+  std::copy(std::begin(offsets), std::end(offsets), std::begin(g_bound.constant_offsets));
+}
+
 // The last declaration a draw looked up by VA (otherwise a registry lookup
 // under its lock per draw): draws in a row mostly use the same one. Cleared
 // when a declaration goes (ForgetVertexDeclarationLocked).
@@ -5038,9 +5054,15 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_bound.shared_words_set = false;
       }
 #endif
-      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set, vs_alloc.ref.offset);
-      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set, ps_alloc.ref.offset);
-      BindConstantSet(cmd, kSharedConstantsSet, sc_alloc.shared_constants_set, sc_alloc.ref.offset);
+      if (MergedConstantsSet()) {
+        // android-port: one set (5) with the three uniform buffers, its dynamic offsets in binding order.
+        BindMergedConstantSet(cmd, Video::UploadsLocked().ConstantsSet(vs_alloc, ps_alloc, sc_alloc),
+                              vs_alloc.ref.offset, ps_alloc.ref.offset, sc_alloc.ref.offset);
+      } else {
+        BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set, vs_alloc.ref.offset);
+        BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set, ps_alloc.ref.offset);
+        BindConstantSet(cmd, kSharedConstantsSet, sc_alloc.shared_constants_set, sc_alloc.ref.offset);
+      }
     }
   } else {
     SetRootDescriptor(cmd, vs_alloc.ref, kDrawRootVertexConstants);

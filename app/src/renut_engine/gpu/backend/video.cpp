@@ -258,6 +258,17 @@ bool InitializeNullTextures(VideoState &s) {
   return true;
 }
 
+}  // namespace
+
+namespace detail {
+plume::RenderFormat SwapChainFormat(const VideoState &s) {
+  const plume::RenderFormat f = s.swap_chain ? s.swap_chain->getFormat() : plume::RenderFormat::UNKNOWN;
+  return f != plume::RenderFormat::UNKNOWN ? f : kSwapChainFormat;
+}
+}  // namespace detail
+
+namespace {
+
 bool BuildPresentPipeline(VideoState &s) {
   s.present_vs = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_vs), "present_vs");
   s.present_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_ps), "present_ps");
@@ -271,7 +282,7 @@ bool BuildPresentPipeline(VideoState &s) {
   desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
   desc.cullMode = plume::RenderCullMode::NONE;
   desc.renderTargetCount = 1;
-  desc.renderTargetFormat[0] = kSwapChainFormat;
+  desc.renderTargetFormat[0] = detail::SwapChainFormat(s);  // android-port: the swap chain's real format
   desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
   desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
   s.present_pipeline = s.device->createGraphicsPipeline(desc);

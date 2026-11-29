@@ -370,11 +370,11 @@ struct FrameCapture {
   std::unique_ptr<plume::RenderBuffer> readback;
   uint32_t width = 0, height = 0, row_texels = 0;
   uint64_t served_render = 0;
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;  // android-port: the target's format
 };
 FrameCapture g_capture;
 
-// The present pipeline's format (kSwapChainFormat in video.cpp).
-constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+// The present pipeline's format (detail::SwapChainFormat, video.cpp; android-port: R8G8B8A8 on Android surfaces).
 
 bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawImage &out) {
   const uint32_t w = image.source_width ? image.source_width : image.width;
@@ -382,7 +382,8 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   if (!w || !h || !Video::EnsureCommandListLocked())
     return false;
   FrameCapture &c = g_capture;
-  if (!c.target || c.width != w || c.height != h) {
+  const plume::RenderFormat kCaptureFormat = detail::SwapChainFormat(s);  // android-port: was B8G8R8A8_UNORM always
+  if (!c.target || c.width != w || c.height != h || c.format != kCaptureFormat) {
     c.framebuffer.reset();
     c.target.reset();
     c.readback.reset();
@@ -403,10 +404,13 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
     }
     c.width = w;
     c.height = h;
+    c.format = kCaptureFormat;
   }
   plume::RenderCommandList *cmd = s.command_list;
   bool raw = false;
-  bool raw_rgba = false;  // the frame texture's bytes are R G B A (else B G R A, as the scan-out's readback)
+  // the frame texture's bytes are R G B A (else B G R A); android-port: the scan-out's readback is R G B A when the
+  // swap chain (and so the capture target) is R8G8B8A8
+  bool raw_rgba = kCaptureFormat == plume::RenderFormat::R8G8B8A8_UNORM;
 #if defined(PLUME_DEKO3D)
   if (REXCVAR_GET(banjo_renut_capture_raw) && IsDeko3D()) {
     const auto *t = static_cast<const plume::Deko3DTexture *>(image.texture);
@@ -418,6 +422,7 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
         break;
       case plume::RenderFormat::B8G8R8A8_UNORM:
         raw = true;
+        raw_rgba = false;  // android-port: explicit (the initial value follows the capture format now)
         break;
       default:
         break;

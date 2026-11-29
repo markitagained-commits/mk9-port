@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MK9 launch tester (com.markita.mk9.tester): the manifest of the repacked tester APK, built privately (no Gradle):
+     one process, no CrashReportActivity (the first screen shows CrashReportDialog). Same as the game app's manifest
+     otherwise. 2026-11-29 (versionCode 3): run 3 guard (format-0 swapchain follow-up, sigaction hooks, 256 KB
+     logcat tail). (versionCode 2): adds LogProvider so Share sends the logs as one zip (content:// Uri with
+     a per-share read grant) instead of a huge EXTRA_TEXT. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.markita.mk9.tester"
+    android:versionCode="4"
+    android:versionName="1.0.6-android.0">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:label="MK9 Tester"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:hasFragileUserData="true"
+        android:appCategory="game"
+        android:isGame="true"
+        android:largeHeap="true"
+        android:hardwareAccelerated="true"
+        android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+
+        <activity
+            android:name="com.markita.mk9.SetupActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="com.markita.mk9.SettingsActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+        <activity
+            android:name="com.markita.mk9.MK9Activity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleInstance"
+            android:resizeableActivity="false"
+            android:preferMinimalPostProcessing="true"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:alwaysRetainTaskState="true" />
+
+        <!-- Share's zip / report file (LogProvider.java): authority <package>.logs, read grant per share only. -->
+        <provider
+            android:name="com.markita.mk9.LogProvider"
+            android:authorities="com.markita.mk9.tester.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

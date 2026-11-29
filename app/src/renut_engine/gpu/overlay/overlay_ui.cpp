@@ -20,6 +20,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/native_window.h"
 #include "renut_engine/gpu/backend/video.h"
+#include "renut_engine/gpu/backend/video_internal.h"  // android-port: detail::SwapChainFormat
 
 #include "host_shaders/overlay_ps.spirv.h"
 #include "host_shaders/overlay_vs.spirv.h"
@@ -428,7 +429,7 @@ bool EnsurePipeline() {
     desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
     desc.cullMode = plume::RenderCullMode::NONE;
     desc.renderTargetCount = 1;
-    desc.renderTargetFormat[0] = plume::RenderFormat::B8G8R8A8_UNORM;
+    desc.renderTargetFormat[0] = ::renut::gpu::detail::SwapChainFormat(State());  // android-port: drawn on the swap chain (R8G8B8A8 on Android)
     desc.renderTargetBlend[0] = plume::RenderBlendDesc::AlphaBlend();
     desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
     desc.inputSlots = &kVertexSlot;

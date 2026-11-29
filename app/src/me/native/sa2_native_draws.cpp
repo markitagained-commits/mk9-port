@@ -52,6 +52,7 @@
 #include "sa2_native_shaders.h"
 #include "sa2_native_hooks.h"  // ActiveLibrary
 #include "sa2_shader_library.h"
+#include "renut_engine/gpu/render/format.h"  // android-port: g_decode_bc_on_cpu, DecodeBlockRow (BC1-BC5 on the CPU)
 
 #include <condition_variable>
 #include <deque>
@@ -2066,6 +2067,25 @@ void TranscodeCtx1(uint8_t* data, size_t bytes) {
   }
 }
 
+// android-port (2026-11-29, Galaxy A16 / Mali-G68: textureCompressionBC 0, BC1-BC5 optimal features 0): without BC
+// (renut::gpu::g_decode_bc_on_cpu, set from the device's features in backend/video.cpp) a BC texture is created in an
+// uncompressed format and its blocks are decoded on the CPU before the upload (the same decoders as renut's textures,
+// render/format.cpp). Returns that format, or VK_FORMAT_UNDEFINED when nothing changes. k_CTX1 arrives here as
+// BC1_RGB (TranscodeCtx1): decoded like BC1 (X in red, Y in green; its blocks never use the transparent code).
+VkFormat BcFallbackFormat(VkFormat f, renut::gpu::TexelConversion& conversion, uint32_t& texel_bytes) {
+  using C = renut::gpu::TexelConversion;
+  if (!renut::gpu::g_decode_bc_on_cpu) return VK_FORMAT_UNDEFINED;
+  switch (f) {
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: conversion = C::BC1; texel_bytes = 4; return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_BC2_UNORM_BLOCK: conversion = C::BC2; texel_bytes = 4; return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_BC3_UNORM_BLOCK: conversion = C::BC3; texel_bytes = 4; return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_BC4_UNORM_BLOCK: conversion = C::BC4; texel_bytes = 1; return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_BC5_UNORM_BLOCK: conversion = C::BC5; texel_bytes = 2; return VK_FORMAT_R8G8_UNORM;
+    default: return VK_FORMAT_UNDEFINED;
+  }
+}
+
 // Same host formats as the emulation.
 bool TextureFormatFor(uint32_t format, TextureFormat& f) {
   switch (format) {
@@ -2533,6 +2553,9 @@ struct Texture {
   std::vector<uint8_t> data;  // levels already laid out for the host: level after level and, in each, layer after layer
   uint32_t levels = 1;        // mip levels of the host image
   std::array<uint32_t, 16> level_displacement{};  // data bytes up to each level
+  // android-port (2026-11-29): the BC format of the guest data when the device has no BC and the image was made
+  // uncompressed instead (BcFallbackFormat); UploadTexture decodes the blocks. VK_FORMAT_UNDEFINED otherwise.
+  VkFormat bc_source = VK_FORMAT_UNDEFINED;
   uint64_t bytes = 0;          // what it counts in bytes_textures_ (for eviction)
   // 1 + its index in in_flight_ while the bind thread runs its vkBindImageMemory; 0 = no. While set, the
   // image exists but has no memory: no command may reference it until CollectBindings.
@@ -9176,8 +9199,14 @@ class DrawsVulkanImpl final : public DrawsVulkan {
       const auto before_create = std::chrono::steady_clock::now();
       const uint64_t wait_before_create = ns_wait_bindings_total_;
       measuring_creation_ = true;
-      const bool created = CreateTextureInThread(texture, tf.format, host_width, host_height, layers, background, levels) ||
-                          CreateTexture(texture.image, tf.format, host_width, host_height, layers, background, levels);
+      // android-port: no BC on the device -> an uncompressed image, decoded in UploadTexture.
+      renut::gpu::TexelConversion bc_conversion{};
+      uint32_t bc_texel_bytes = 0;
+      const VkFormat bc_host = BcFallbackFormat(tf.format, bc_conversion, bc_texel_bytes);
+      const VkFormat host_format = bc_host != VK_FORMAT_UNDEFINED ? bc_host : tf.format;
+      texture.bc_source = bc_host != VK_FORMAT_UNDEFINED ? tf.format : VK_FORMAT_UNDEFINED;
+      const bool created = CreateTextureInThread(texture, host_format, host_width, host_height, layers, background, levels) ||
+                          CreateTexture(texture.image, host_format, host_width, host_height, layers, background, levels);
       measuring_creation_ = false;
       {
         const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -10132,10 +10161,56 @@ class DrawsVulkanImpl final : public DrawsVulkan {
     return true;
   }
 
+  // android-port (2026-11-29): texture.data holds BC blocks (texture.bc_source) for an uncompressed image: decodes
+  // every level and layer (slice) to texels, tightly packed at each level's size, and rewrites level_displacement to
+  // match (PrepareTexture recomputes it from the guest layout before the next upload).
+  void DecodeBcForUpload(Texture& texture) {
+    renut::gpu::TexelConversion conversion{};
+    uint32_t texel_bytes = 0;
+    if (BcFallbackFormat(texture.bc_source, conversion, texel_bytes) == VK_FORMAT_UNDEFINED) {
+      return;
+    }
+    const uint32_t block_bytes = (texture.bc_source == VK_FORMAT_BC2_UNORM_BLOCK || texture.bc_source == VK_FORMAT_BC3_UNORM_BLOCK ||
+                                  texture.bc_source == VK_FORMAT_BC5_UNORM_BLOCK) ? 16 : 8;
+    const uint32_t slices = texture.layers * (texture.background ? texture.background : 1);
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> rows;  // 4 rows of whole blocks
+    std::array<uint32_t, 16> displacement{};
+    size_t in_at = 0;
+    for (uint32_t n = 0; n < texture.levels; ++n) {
+      const uint32_t w = std::max(texture.image.width >> n, 1u), h = std::max(texture.image.height >> n, 1u);
+      const uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
+      displacement[n] = uint32_t(out.size());
+      const size_t level_in = size_t(bx) * by * block_bytes;
+      const size_t level_out = size_t(w) * h * texel_bytes;
+      in_at = texture.level_displacement[n];
+      const size_t out_at = out.size();
+      out.resize(out_at + level_out * slices);
+      rows.resize(size_t(bx) * 4 * 4 * texel_bytes);
+      for (uint32_t s = 0; s < slices; ++s) {
+        const uint8_t* src = texture.data.data() + in_at + level_in * s;
+        if (in_at + level_in * (s + 1) > texture.data.size()) break;  // short data: the rest stays zero
+        uint8_t* dst = out.data() + out_at + level_out * s;
+        for (uint32_t y = 0; y < by; ++y) {
+          renut::gpu::DecodeBlockRow(conversion, src + size_t(y) * bx * block_bytes, rows.data(), bx, bx * 4 * texel_bytes);
+          for (uint32_t r = 0; r < 4 && y * 4 + r < h; ++r) {
+            std::memcpy(dst + size_t(y * 4 + r) * w * texel_bytes, rows.data() + size_t(r) * bx * 4 * texel_bytes,
+                        size_t(w) * texel_bytes);
+          }
+        }
+      }
+    }
+    texture.level_displacement = displacement;
+    texture.data.swap(out);
+  }
+
   bool UploadTexture(Texture& texture) {
     const VkCommandBuffer upload = context_->CommandsUpload();
     if (!upload || !texture.needs_upload) {
       return upload != VK_NULL_HANDLE;
+    }
+    if (texture.bc_source != VK_FORMAT_UNDEFINED) {
+      DecodeBcForUpload(texture);  // android-port: BC blocks -> texels (no BC on this device)
     }
     VkDeviceSize offset;
     Reserve(texture.data.size(), 16, offset);  // BC: offset multiple of the block

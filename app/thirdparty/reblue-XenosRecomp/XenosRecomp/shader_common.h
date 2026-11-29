@@ -106,9 +106,19 @@ struct PushConstants
 // Same bytes, same offsets. The host shaders (point_sprite_gs) still read SharedConstants through the push constant.
 struct RenutUboFloat { float4 v[256]; };
 struct RenutUboShared { uint4 v[RENUT_SHARED_VECTORS]; };
+#if defined(BANJO_DEKO3D)
 [[vk::binding(0, 5)]] ConstantBuffer<RenutUboFloat> g_UboVertex;
 [[vk::binding(0, 6)]] ConstantBuffer<RenutUboFloat> g_UboPixel;
 [[vk::binding(0, 7)]] ConstantBuffer<RenutUboShared> g_UboShared;
+#else
+// android-port (2026-11-29, Mali-G68 run 4): the three uniform buffers share set 5 (bindings 0, 1, 2), so the draw
+// layout has 6 descriptor sets. With one set each (sets 5-7) it had 8, over the maxBoundDescriptorSets of 7 that
+// Mali-G68 reports (the Vulkan minimum is 4): vkCreatePipelineLayout overran the driver's stack (SIGABRT, "stack
+// corruption detected"). render/pipeline.cpp (BuildDrawLayout) and render/upload_ring.cpp (ConstantsSet) match.
+[[vk::binding(0, 5)]] ConstantBuffer<RenutUboFloat> g_UboVertex;
+[[vk::binding(1, 5)]] ConstantBuffer<RenutUboFloat> g_UboPixel;
+[[vk::binding(2, 5)]] ConstantBuffer<RenutUboShared> g_UboShared;
+#endif
 #define RENUT_SHARED_UINT(o)       (g_UboShared.v[uint(o) >> 4][(uint(o) >> 2) & 3u])
 #define RENUT_SHARED_FLOAT(o)      asfloat(RENUT_SHARED_UINT(o))
 #define RENUT_SHARED_FLOAT2(o)     float2(RENUT_SHARED_FLOAT(o), RENUT_SHARED_FLOAT((o) + 4))

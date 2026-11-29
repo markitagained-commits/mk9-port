@@ -28,6 +28,20 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.widget.Toast;
 
 final class CrashReport {
     static final String GAME_PROCESS_SUFFIX = ":game";
@@ -83,11 +97,86 @@ final class CrashReport {
                 if (logcatFile.isFile()) { prev.delete(); logcatFile.renameTo(prev); }
                 for (int i = 1; i <= 3; i++) new File(logs, "logcat.txt." + i).delete();
             }
-            // -r: rotate at 4 MB, -n: keep 3 rotated files. Own UID only (what an app may read).
-            logcat = new ProcessBuilder("logcat", "-v", "threadtime", "-f", logcatFile.getPath(), "-r", "4096",
-                    "-n", "3").redirectErrorStream(true).start();
+            // Run 3: "logcat -f" lost its unflushed tail when the process died (the capture stopped at 80 KB, a second
+            // before the crash). Now logcat writes to a pipe and a reader thread appends every line to logcat.txt
+            // straight away (one write() per line, no buffering), trimming the file to its last 256 KB whenever it
+            // passes 512 KB. Own UID only (what an app may read).
+            final Process p = new ProcessBuilder("logcat", "-v", "threadtime").redirectErrorStream(true).start();
+            logcat = p;
+            final File out = logcatFile;
+            Thread t = new Thread(() -> pumpLogcat(p, out), "mk9-logcat");
+            t.setDaemon(true);
+            t.start();
         } catch (Throwable ignored) {
             logcat = null;
+        }
+    }
+
+
+    static final int LOGCAT_KEEP = 256 * 1024;
+
+    /** Copies logcat's stdout to {@code out} line by line; keeps the last 256 KB once the file passes 512 KB. */
+    private static void pumpLogcat(Process p, File out) {
+        byte[] buf = new byte[16384];
+        try (InputStream in = p.getInputStream()) {
+            FileOutputStream fo = new FileOutputStream(out, true);
+            long size = out.length();
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                fo.write(buf, 0, n);  // unbuffered: in the page cache at once, survives the process dying
+                size += n;
+                if (size > 2L * LOGCAT_KEEP) {
+                    fo.close();
+                    trimToTail(out, LOGCAT_KEEP);
+                    fo = new FileOutputStream(out, true);
+                    size = out.length();
+                }
+            }
+            fo.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Rewrites f with its last {@code keep} bytes, starting at a line boundary. */
+    static void trimToTail(File f, int keep) {
+        try {
+            byte[] b;
+            try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+                long len = r.length();
+                if (len <= keep) return;
+                b = new byte[keep];
+                r.seek(len - keep);
+                r.readFully(b);
+            }
+            int start = 0;
+            while (start < b.length && b[start] != '\n') start++;
+            start = start < b.length ? start + 1 : 0;
+            File tmp = new File(f.getPath() + ".tmp");
+            try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(b, start, b.length - start); }
+            if (!tmp.renameTo(f)) tmp.delete();
+        } catch (IOException ignored) {
+        }
+    }
+
+    /** Report side, after the game process died: logd still holds its last lines (the in-process capture can miss
+     *  the final ones). Writes logs/logcat.final.txt with the last 256 KB of the dead pid's lines. */
+    static String finalLogcat(File logs, String marker) {
+        String pid = null;
+        int i = marker.lastIndexOf(" pid ");
+        if (i >= 0) { int j = i + 5, k = j; while (k < marker.length() && Character.isDigit(marker.charAt(k))) k++; if (k > j) pid = marker.substring(j, k); }
+        if (pid == null) return "";
+        try {
+            Process p = new ProcessBuilder("logcat", "-d", "-v", "threadtime", "--pid=" + pid).redirectErrorStream(true).start();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            try (InputStream in = p.getInputStream()) { int n; while ((n = in.read(buf)) > 0) bo.write(buf, 0, n); }
+            byte[] all = bo.toByteArray();
+            int from = Math.max(0, all.length - LOGCAT_KEEP);
+            File f = new File(logs, "logcat.final.txt");
+            try (FileOutputStream o = new FileOutputStream(f)) { o.write(all, from, all.length - from); }
+            return new String(all, from, all.length - from, StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return "(logcat --pid failed: " + t + ")\n";
         }
     }
 
@@ -114,6 +203,11 @@ final class CrashReport {
     // Main process side
     // ---------------------------------------------------------------------------------------------------------------
 
+    /** The game's process: ":game" when the manifest has it, else the app's only process (repacked builds). */
+    static boolean isGameProcess(Context c, String name) {
+        return name != null && (name.endsWith(GAME_PROCESS_SUFFIX) || name.equals(c.getPackageName()));
+    }
+
     static boolean gameProcessRunning(Context c) {
         ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
         if (am == null) return false;
@@ -133,7 +227,7 @@ final class CrashReport {
             try {
                 ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
                 for (ApplicationExitInfo e : am.getHistoricalProcessExitReasons(null, 0, 4)) {
-                    if (e.getProcessName() == null || !e.getProcessName().endsWith(GAME_PROCESS_SUFFIX)) continue;
+                    if (!isGameProcess(c, e.getProcessName())) continue;
                     if (e.getTimestamp() < marker(c).lastModified() - 5000) break;
                     int r = e.getReason();
                     if ((r == ApplicationExitInfo.REASON_USER_REQUESTED || r == 11 /* USER_STOPPED */)
@@ -153,7 +247,12 @@ final class CrashReport {
     static String build(Context c) {
         File logs = logsDir(c);
         StringBuilder sb = new StringBuilder(256 * 1024);
+        sb.append(summary(c)).append("\n\n");
         sb.append("=== MK9 crash report ").append(now()).append(" ===\n");
+        sb.append("last stage: ").append(readTail(new File(logs, "stage.txt"), 1024).trim()).append('\n');
+        sb.append("\n=== stages (logs/stages.log) ===\n").append(orNone(readTail(new File(logs, "stages.log"), 8192)));
+        sb.append("\n=== guard tombstone (logs/tombstone_guard.txt) ===\n").append(orNone(readHead(new File(logs, "tombstone_guard.txt"), 64 * 1024)));
+        sb.append("\n=== guard header ===\n").append(Guard.header(c));
         sb.append("marker: ").append(readTail(marker(c), 512).trim()).append('\n');
         device(c, sb);
         sb.append("\n=== System exit record (game process) ===\n");
@@ -168,8 +267,10 @@ final class CrashReport {
         sb.append(orNone(tailLines(logcatDump(), 1500)));
         File cap = new File(logs, "logcat.txt");
         if (!cap.isFile() || cap.length() == 0) cap = new File(logs, "logcat.txt.1");
-        sb.append("\n=== logs/logcat.txt written by the game process (tail) ===\n");
-        sb.append(orNone(readTail(cap, 96 * 1024)));
+        sb.append("\n=== logs/logcat.txt written by the game process (last 256 KB) ===\n");
+        sb.append(orNone(readTail(cap, LOGCAT_KEEP)));
+        sb.append("\n=== logcat -d --pid of the game process, read after it died (logs/logcat.final.txt, last 256 KB) ===\n");
+        sb.append(orNone(finalLogcat(logs, readTail(marker(c), 512))));
         String text = sb.toString();
         writeText(reportFile(c), text, false);
         File m = marker(c);
@@ -177,6 +278,28 @@ final class CrashReport {
         seen.delete();
         m.renameTo(seen);
         return text;
+    }
+
+    /** One line: what killed the last run and where it got to. */
+    static String summary(Context c) {
+        File logs = logsDir(c);
+        String tomb = readHead(new File(logs, "tombstone_guard.txt"), 1024);
+        String stage = readTail(new File(logs, "stage.txt"), 512).trim();
+        String reason = "";
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+                for (ApplicationExitInfo e : am.getHistoricalProcessExitReasons(null, 0, 6)) {
+                    if (!isGameProcess(c, e.getProcessName()) || e.getPid() == android.os.Process.myPid()) continue;
+                    reason = reasonName(e.getReason()) + (e.getReason() == ApplicationExitInfo.REASON_SIGNALED
+                            || e.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE ? " sig " + e.getStatus() : "")
+                            + ", rss " + (e.getRss() / 1024) + " MB" + (e.getDescription() != null ? " (" + e.getDescription() + ")" : "");
+                    break;
+                }
+            } catch (Throwable ignored) { }
+        }
+        String first = tomb != null && tomb.startsWith("MK9 CRASH") ? tomb.split("\n", 2)[0] : "MK9: last run ended abnormally";
+        return first + (reason.isEmpty() ? "" : " | system: " + reason) + " | " + (stage.isEmpty() ? "stage ?" : stage);
     }
 
     private static String orNone(String s) { return s == null || s.isEmpty() ? "(none)\n" : s; }
@@ -233,7 +356,7 @@ final class CrashReport {
         }
         int shown = 0;
         for (ApplicationExitInfo e : list) {
-            boolean game = e.getProcessName() != null && e.getProcessName().endsWith(GAME_PROCESS_SUFFIX);
+            boolean game = isGameProcess(c, e.getProcessName());
             if (!game && shown > 0) continue;
             sb.append(String.format(Locale.ROOT, "- %s pid %d %s: reason %s, status %d, importance %d, rss %d KB, pss %d KB\n  %s\n",
                     new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date(e.getTimestamp())),
@@ -324,6 +447,144 @@ final class CrashReport {
         } catch (Throwable t) {
             return "(logcat failed: " + t + ")\n";
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Share / Save to Downloads (fix/play-crash 2026-11-29)
+    //
+    // The report is ~600 KB and the logcat capture several MB. Anything put in an Intent extra or on the clipboard
+    // goes through one binder transaction (about 1 MB for the whole process, UTF-16 for strings): a big EXTRA_TEXT
+    // threw TransactionTooLargeException and killed the app on Share. Now the logs travel as one zip file behind a
+    // content:// Uri (LogProvider, read grant per share) and EXTRA_TEXT carries only a short summary.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** Upper bound for any text that goes through a binder transaction (EXTRA_TEXT, clipboard summary). */
+    static final int SHARE_TEXT_MAX = 4000;
+    static final String ZIP_NAME = "mk9_logs.zip";
+
+    static File zipFile(Context c) { return new File(logsDir(c), ZIP_NAME); }
+
+    /** The first lines of the report (summary, stage, stages), never more than SHARE_TEXT_MAX chars. */
+    static String shortSummary(String report) {
+        if (report == null) report = "";
+        String s = report.length() > SHARE_TEXT_MAX - 200 ? report.substring(0, SHARE_TEXT_MAX - 200) : report;
+        int cut = s.lastIndexOf('\n');
+        if (report.length() > s.length() && cut > 0) s = s.substring(0, cut + 1);
+        return s + (report.length() > s.length() ? "\n[... the full report and all logs are in the attached " + ZIP_NAME + "]\n" : "");
+    }
+
+    /** Writes logs/mk9_logs.zip: the report, stage.txt, stages.log, tombstone_guard.txt, crash.txt, the logcat
+     *  captures and the newest game log (whatever of these exists). */
+    static synchronized File buildZip(Context c, String report) throws IOException {
+        File logs = logsDir(c);
+        if (report != null && !report.isEmpty() && !reportFile(c).isFile()) writeText(reportFile(c), report, false);
+        List<File> files = new ArrayList<>();
+        for (String n : new String[] { "crash_report.txt", "stage.txt", "stages.log", "tombstone_guard.txt", "crash.txt",
+                "logcat.txt", "logcat.final.txt", "logcat.txt.1", "logcat.txt.2", "logcat.txt.3", "logcat.prev.txt", "running.txt",
+                "running.reported.txt" }) {
+            File f = new File(logs, n);
+            if (f.isFile()) files.add(f);
+        }
+        File gameLog = newestGameLog(logs);
+        if (gameLog != null && !files.contains(gameLog)) files.add(gameLog);
+        File tmp = new File(logs, ZIP_NAME + ".tmp");
+        byte[] buf = new byte[65536];
+        try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(tmp))) {
+            for (File f : files) {
+                z.putNextEntry(new ZipEntry(f.getName()));
+                try (InputStream in = new FileInputStream(f)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
+                } catch (IOException e) {
+                    z.write(("(" + e + ")\n").getBytes(StandardCharsets.UTF_8));
+                }
+                z.closeEntry();
+            }
+        }
+        File out = zipFile(c);
+        out.delete();
+        if (!tmp.renameTo(out)) throw new IOException("rename " + tmp + " failed");
+        return out;
+    }
+
+    static String stampedZipName() {
+        return "mk9_logs_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date()) + ".zip";
+    }
+
+    /** Share: zip on a background thread, then ACTION_SEND with the zip as a content:// stream and only a short
+     *  summary as text. Every failure ends in a toast, never in a crash. */
+    static void share(final Activity a, final String report) {
+        final Handler ui = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            File zip = null;
+            Throwable err = null;
+            try { zip = buildZip(a, report); } catch (Throwable t) { err = t; }
+            final File fz = zip;
+            final Throwable fe = err;
+            ui.post(() -> {
+                try {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.putExtra(Intent.EXTRA_SUBJECT, "MK9 crash report");
+                    send.putExtra(Intent.EXTRA_TEXT, shortSummary(report));
+                    if (fz != null) {
+                        Uri uri = LogProvider.uri(a, ZIP_NAME);
+                        send.setType("application/zip");
+                        send.putExtra(Intent.EXTRA_STREAM, uri);
+                        send.setClipData(ClipData.newUri(a.getContentResolver(), ZIP_NAME, uri));
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } else {
+                        send.setType("text/plain");
+                        toast(a, "Could not zip the logs (" + fe + "); sharing the summary only");
+                    }
+                    Intent chooser = Intent.createChooser(send, "Share the crash report");
+                    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    a.startActivity(chooser);
+                } catch (Throwable t) {
+                    toast(a, "Share failed: " + t + ". Use Save to Downloads instead.");
+                }
+            });
+        }, "mk9-share").start();
+    }
+
+    /** Save to Downloads: the zip through MediaStore (API 29+, no permission), on a background thread. */
+    static void saveToDownloads(final Activity a, final String report) {
+        final Handler ui = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            String msg;
+            try {
+                File zip = buildZip(a, report);
+                String name = stampedZipName();
+                ContentResolver cr = a.getContentResolver();
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                Uri item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (item == null) throw new IOException("MediaStore insert returned null");
+                try (java.io.OutputStream out = cr.openOutputStream(item); InputStream in = new FileInputStream(zip)) {
+                    if (out == null) throw new IOException("no output stream for " + item);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } catch (Throwable t) {
+                    try { cr.delete(item, null, null); } catch (Throwable ignored) { }
+                    throw t;
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                cr.update(item, done, null, null);
+                msg = "Saved to Downloads/" + name + " (" + (zip.length() / 1024) + " KB)";
+            } catch (Throwable t) {
+                msg = "Save failed: " + t;
+            }
+            final String m = msg;
+            ui.post(() -> toast(a, m));
+        }, "mk9-save").start();
+    }
+
+    static void toast(Context c, String m) {
+        try { Toast.makeText(c, m, Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
