@@ -1,15 +1,16 @@
 # Mortal Kombat Komplete Edition settings, read at start. This file lives in the app's files folder
 # (Android/data/com.markita.mk9/files/mk9.toml), next to game_root/ (your extracted disc), logs/ and cache/.
 
-# Quality: auto (picked from the phone's RAM and chip at each start), low, low720, medium or high.
-#   low    = 480p, 30 fps cap, 256 MB GPU memory (4 GB phones such as the Galaxy A16)
-#   low720 = 720p, 30 fps cap, 320 MB             (4 GB phones that hold 720p at 30)
-#   medium = 720p, 60 fps,     384 MB
-#   high   = 720p, 60 fps,     512 MB (the Switch build's settings)
+# Quality: auto (picked from the phone's RAM and chip at each start), low, low720, medium or high. All run at 60 fps
+# (MK9's game logic is 60 Hz); the low presets get there with a lower resolution:
+#   low    = 360p, 256 MB GPU memory (4 GB phones such as the Galaxy A16)
+#   low720 = 540p, 320 MB            (name kept from older versions)
+#   medium = 720p, 384 MB
+#   high   = 720p, 512 MB (the Switch build's settings)
 mk9_quality_preset = "auto"
 # Uncomment to override the preset key by key:
-# renut_resolution = "480p"          # 480p, 720p, 1080p
-# mk9_fps_cap = 30                   # 0 = none, 30, 60
+# renut_resolution = "480p"          # 360p, 480p, 540p, 680p, 720p, 1080p (next start)
+# mk9_fps_cap = 60                   # 60 (paced) or 0 = uncapped, for testing
 # mk9_gpu_memory_budget_mb = 256     # lower = less RAM, more texture reloads (short hitches at stage changes)
 
 # Anti-aliasing: 0 = off, 2 = 2x, 4 = 4x. Smoother edges, more GPU work.
@@ -19,7 +20,16 @@ sa2_vsync_relaxed = true
 # Face buttons by position, as on an Xbox pad (bottom = A). false = by letter.
 input_xbox_layout = true
 
-# On-screen pad: auto (hidden while a controller is connected), on, off.
+# Screen: fit = whole 16:9 picture, aspect-correct, centred clear of the camera cut-out (black side bars on long
+# phones, bars top/bottom on tablets); stretch = fill the screen (distorted); zoom = fill the screen, cropping
+# the top and bottom.
+display_mode = "fit"
+
+# On-screen pad: auto (hidden while a controller is connected), on, off. The stick floats: put your left thumb
+# anywhere on the left side of the screen. Opacity in percent, size in percent of the built-in layout.
 touch_controls = "auto"
 touch_controls_opacity = 45
 touch_controls_scale = 100
+# Stick dead zone (percent of its radius) and the extra width of the diagonals (degrees) for down-forward/back.
+touch_controls_stick_deadzone = 15
+touch_controls_diagonal_bias = 6

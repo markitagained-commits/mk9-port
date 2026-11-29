@@ -2595,7 +2595,11 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
         if (ms > 30.0) {
           uint64_t end = 0;
 #if defined(__aarch64__)
-          asm volatile("mrs %0, cntpct_el0" : "=r"(end));  // libnx's armGetSystemTick
+          #if defined(__ANDROID__)
+    asm volatile("mrs %0, cntvct_el0" : "=r"(end));  // Android traps CNTPCT_EL0 at EL0 (SIGILL on Exynos); CNTVCT is allowed
+#else
+    asm volatile("mrs %0, cntpct_el0" : "=r"(end));
+#endif  // libnx's armGetSystemTick
 #endif
           const uint64_t long_value = uint64_t((ms + 33.3) * 19200.0);
           RexSwitchPerfHitch(end > long_value ? end - long_value : 0, end);

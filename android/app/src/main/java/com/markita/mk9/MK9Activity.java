@@ -131,6 +131,9 @@ public class MK9Activity extends SDLActivity {
     /** Frames the game presented per second since the last call (src/mk9_android_jni.cpp). */
     private static native float nativeGameFps();
 
+    /** {average frame ms, 1 % low fps, frames over 36 ms} of the last second (src/mk9_android_jni.cpp). */
+    private static native float[] nativeFrameStats();
+
     private final Handler overlayHandler = new Handler(Looper.getMainLooper());
     private TextView overlay;
 
@@ -159,6 +162,13 @@ public class MK9Activity extends SDLActivity {
             sb.append(String.format(Locale.ROOT, "%.0f fps", nativeGameFps()));
         } catch (UnsatisfiedLinkError e) {
             sb.append("-- fps");
+        }
+        try {
+            float[] st = nativeFrameStats();
+            if (st != null && st.length == 3 && st[0] > 0) {
+                sb.append(String.format(Locale.ROOT, "  %.1f ms  1%% low %.0f  >36ms %d", st[0], st[1], (int) st[2]));
+            }
+        } catch (UnsatisfiedLinkError ignored) {
         }
         long rssKb = residentKb();
         if (rssKb > 0) sb.append(String.format(Locale.ROOT, "  RAM %d MB", rssKb / 1024));
@@ -225,8 +235,13 @@ public class MK9Activity extends SDLActivity {
         }
     }
 
-    // 90/120 Hz panels: the highest mode at the current resolution, so a 60 fps game is shown with less wait for
-    // the next refresh (the game still runs at its own 60 or the preset's 30).
+    private static boolean isMultipleOf60(float hz) {
+        float r = hz / 60f;
+        return r >= 0.98f && Math.abs(r - Math.round(r)) < 0.02f;
+    }
+
+    // The highest display mode at the current resolution whose refresh is a multiple of 60 (the game's paced rate);
+    // ANativeWindow_setFrameRate(60, FIXED_SOURCE) on the swapchain's window asks the same of the compositor.
     private void preferHighestRefreshRate(Window window) {
         if (Build.VERSION.SDK_INT < 23) {
             return;
@@ -234,11 +249,18 @@ public class MK9Activity extends SDLActivity {
         Display display = getWindowManager().getDefaultDisplay();
         Display.Mode current = display.getMode();
         Display.Mode best = current;
+        // android-port (2026-11-29): the game is paced at 60 fps, so only a refresh rate that is a multiple of 60
+        // (60, 120) shows every frame for the same time; 90 Hz would alternate 1 and 2 refreshes per frame (judder).
+        boolean bestEven = isMultipleOf60(current.getRefreshRate());
         for (Display.Mode m : display.getSupportedModes()) {
-            if (m.getPhysicalWidth() == current.getPhysicalWidth()
-                    && m.getPhysicalHeight() == current.getPhysicalHeight()
-                    && m.getRefreshRate() > best.getRefreshRate()) {
+            if (m.getPhysicalWidth() != current.getPhysicalWidth()
+                    || m.getPhysicalHeight() != current.getPhysicalHeight()) {
+                continue;
+            }
+            boolean even = isMultipleOf60(m.getRefreshRate());
+            if ((even && !bestEven) || (even == bestEven && m.getRefreshRate() > best.getRefreshRate())) {
                 best = m;
+                bestEven = even;
             }
         }
         WindowManager.LayoutParams lp = window.getAttributes();

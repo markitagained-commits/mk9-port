@@ -38,10 +38,12 @@
 #include <rex/logging.h>
 #include <rex/main_android.h>
 
+REXCVAR_DECLARE(int32_t, mk9_fps_cap);  // renut_engine/gpu/backend/present.cpp
+
 REXCVAR_DEFINE_STRING(mk9_quality_preset, "auto", "MK9/Android",
-                      "Quality preset: auto (from the phone's RAM and SoC at each start), low (480p, 30 fps cap, "
-                      "256 MB GPU budget), low720 (720p, 30 fps cap, 320 MB), medium (720p, 60 fps, 384 MB) or high (720p, 60 fps, 512 MB). Keys set "
-                      "in mk9.toml win over the preset")
+                      "Quality preset: auto (from the phone's RAM and SoC at each start), low (360p, 256 MB GPU budget), "
+                      "low720 (540p, 320 MB; name kept for old mk9.toml files), medium (720p, 384 MB) or high "
+                      "(720p, 512 MB); all paced at 60 fps. Keys set in mk9.toml win over the preset")
     .allowed({"auto", "low", "low720", "medium", "high"});
 
 namespace mk9::android {
@@ -110,15 +112,23 @@ void ApplyQualityPreset() {
     const char* resolution;
     int fps_cap, budget_mb, reserve_mb;
   };
-  const Values v = preset == "low"      ? Values{"480p", 30, 256, 96}
-                   : preset == "low720" ? Values{"720p", 30, 320, 112}
+  // android-port (2026-11-29, owner): MK9's logic runs at 60, so every preset paces at 60 (a 30 cap changed the game's
+  // speed/timing); the low presets reach it with a lower render resolution and GPU budget instead.
+  const Values v = preset == "low"      ? Values{"360p", 60, 256, 96}
+                   : preset == "low720" ? Values{"540p", 60, 320, 112}
                    : preset == "medium" ? Values{"720p", 60, 384, 128}
                                         : Values{"720p", 60, 512, 192};
   SetUnlessPlayerSet("renut_resolution", v.resolution);
   SetUnlessPlayerSet("mk9_fps_cap", std::to_string(v.fps_cap));
+  // MK9 runs its logic at 60: any other cap (an older mk9.toml's 30 or 45) slows the game; only 60 or 0 (uncapped,
+  // for testing) are taken.
+  if (const int32_t cap = REXCVAR_GET(mk9_fps_cap); cap != 0 && cap != 60) {
+    REXLOG_WARN("[android] mk9_fps_cap = {} is not supported (the game's logic runs at 60): using 60", cap);
+    rex::cvar::SetFlagByName("mk9_fps_cap", "60");
+  }
   SetUnlessPlayerSet("mk9_gpu_memory_budget_mb", std::to_string(v.budget_mb));
   SetUnlessPlayerSet("banjo_renut_textures_reserve_mb", std::to_string(v.reserve_mb));
-  REXLOG_INFO("[android] quality preset {} ({}; RAM {} MB, SoC \"{}\"): render {}, fps cap {}, GPU budget {} MB, "
+  REXLOG_WARN("[android] quality preset {} ({}; RAM {} MB, SoC \"{}\"): render {}, fps cap {}, GPU budget {} MB, "
               "texture reserve {} MB (keys set in mk9.toml win)",
               preset, REXCVAR_GET(mk9_quality_preset) == "auto" ? "auto" : "forced", ram >> 20, soc,
               v.resolution, v.fps_cap, v.budget_mb, v.reserve_mb);

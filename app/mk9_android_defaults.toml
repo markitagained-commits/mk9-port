@@ -13,7 +13,8 @@ sa2_renut_gamma_ramp = false
 sa2_shader_misses = ""
 
 # A log in the files folder (logs/), as the Switch keeps one on the SD card.
-log_level = "info"
+# Release: warnings and the 5 s "[fps]" status line only (no per-call info lines). "info" for diagnostics.
+log_level = "warn"
 log_to_file = true
 
 sa2_cpu_enhancements = true

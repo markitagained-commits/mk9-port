@@ -7,6 +7,8 @@
 // From usf4-nx's usf4_frame_counter.cpp, without its "[hitch]" breakdown (that needs USF4's GPU/job/limiter wait
 // hooks, which MK9 does not have yet): a frame longer than mk9_hitch_log_ms is only reported with its length.
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -23,9 +25,44 @@ REXCVAR_DEFINE_INT32(mk9_hitch_log_ms, 0, "MK9", "Frames longer than this (ms) g
 
 std::atomic<uint64_t> g_mk9_game_frames{0};
 
+// android-port (2026-11-29): frame-time statistics of the last second, for the performance overlay
+// (src/mk9_android_jni.cpp nativeFrameStats): average frame time (ms), 1 % low (fps of the slowest 1 % of frames),
+// frames over 36 ms (a 30 fps frame that missed its 33.3 ms slot). Written by the game thread once a second.
+std::atomic<float> g_mk9_stat_avg_ms{0.0f};
+std::atomic<float> g_mk9_stat_low1_fps{0.0f};
+std::atomic<int32_t> g_mk9_stat_over36{0};
+
 extern "C" void RexSwitchPerfHitch(uint64_t start, uint64_t end);  // sdk switch_perf.cpp (PC: me_pc_stubs.cpp)
 
 namespace {
+
+// Frame times (microseconds) of one window, fixed storage (no allocation on the game thread).
+struct FrameWindow {
+  std::array<uint32_t, 4096> us{};
+  uint32_t count = 0;
+  void Add(uint64_t dt) {
+    if (count < us.size()) us[count++] = uint32_t(std::min<uint64_t>(dt, 0xFFFFFFFFu));
+  }
+  // avg ms, 1 % low fps (the average of the slowest 1 % of frames, as fps), frames over 36 ms.
+  void Stats(double& avg_ms, double& low1_fps, uint32_t& over36) {
+    avg_ms = low1_fps = 0;
+    over36 = 0;
+    if (!count) return;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      sum += us[i];
+      if (us[i] > 36000) ++over36;
+    }
+    avg_ms = double(sum) / count / 1000.0;
+    const uint32_t worst = std::max<uint32_t>(1, count / 100);
+    std::nth_element(us.begin(), us.begin() + (count - worst), us.begin() + count);
+    uint64_t worst_sum = 0;
+    for (uint32_t i = count - worst; i < count; ++i) worst_sum += us[i];
+    const double worst_ms = double(worst_sum) / worst / 1000.0;
+    low1_fps = worst_ms > 0 ? 1000.0 / worst_ms : 0;
+    count = 0;
+  }
+};
 
 void Report() {
   using clock = std::chrono::steady_clock;
@@ -42,7 +79,11 @@ void Report() {
   if (dt > 30000) {
 #if defined(__aarch64__)
     uint64_t end = 0;
-    asm volatile("mrs %0, cntpct_el0" : "=r"(end));  // libnx's armGetSystemTick, 19.2 MHz
+    #if defined(__ANDROID__)
+    asm volatile("mrs %0, cntvct_el0" : "=r"(end));  // Android traps CNTPCT_EL0 at EL0 (SIGILL on Exynos); CNTVCT is allowed
+#else
+    asm volatile("mrs %0, cntpct_el0" : "=r"(end));
+#endif  // libnx's armGetSystemTick, 19.2 MHz
     const uint64_t length = dt * 192 / 10;
     RexSwitchPerfHitch(end > length ? end - length : 0, end);
 #endif
@@ -51,10 +92,29 @@ void Report() {
     REXLOG_INFO("[hitch] frame {} took {:.1f} ms", g_mk9_game_frames.load(std::memory_order_relaxed), dt / 1000.0);
   }
   ++window_frames;
+  static FrameWindow log_window, overlay_window;
+  static clock::time_point overlay_start = now;
+  log_window.Add(dt);
+  overlay_window.Add(dt);
+  if (now - overlay_start >= std::chrono::seconds(1)) {
+    double avg = 0, low = 0;
+    uint32_t over = 0;
+    overlay_window.Stats(avg, low, over);
+    g_mk9_stat_avg_ms.store(float(avg), std::memory_order_relaxed);
+    g_mk9_stat_low1_fps.store(float(low), std::memory_order_relaxed);
+    g_mk9_stat_over36.store(int32_t(over), std::memory_order_relaxed);
+    overlay_start = now;
+  }
   const double elapsed = std::chrono::duration<double>(now - window_start).count();
   if (elapsed >= 5.0) {
-    REXLOG_INFO("[fps] {:.1f} fps over {:.1f} s ({} frames), longest frame {:.1f} ms, total {}", window_frames / elapsed,
-                elapsed, window_frames, worst_us / 1000.0, g_mk9_game_frames.load(std::memory_order_relaxed));
+    double avg = 0, low = 0;
+    uint32_t over = 0;
+    log_window.Stats(avg, low, over);
+    // At warn level: the release log level (Android) is warn, and this 5 s status line is what test runs measure.
+    REXLOG_WARN("[fps] {:.1f} fps over {:.1f} s ({} frames), frame avg {:.1f} ms, 1% low {:.1f} fps, {} frames > 36 ms, "
+                "longest {:.1f} ms, total {}",
+                window_frames / elapsed, elapsed, window_frames, avg, low, over, worst_us / 1000.0,
+                g_mk9_game_frames.load(std::memory_order_relaxed));
     window_start = now;
     window_frames = 0;
     worst_us = 0;

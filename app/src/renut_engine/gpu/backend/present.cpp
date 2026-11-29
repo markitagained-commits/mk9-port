@@ -7,6 +7,8 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cerrno>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +21,9 @@
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
+#include <time.h>
 #endif
 
 #include <rex/cvar.h>
@@ -77,6 +82,10 @@ REXCVAR_DEFINE_INT32(mk9_fps_cap, 0, "MK9/Renderer",
 // android-port (2026-11-28): FIFO or MAILBOX with vsync on (Vulkan back end). mailbox: the newest finished frame is
 // shown at the next refresh and nothing queues behind it (less latency than FIFO, where up to two frames wait); FIFO
 // when the surface does not offer it. Frames in flight stay at kFramesInFlight (2).
+REXCVAR_DEFINE_STRING(display_mode, "fit", "Display",
+                      "How the game's 16:9 picture fills the screen: fit (whole picture, aspect-correct, centred in "
+                      "the safe area with black bars), stretch (fills the screen, distorted), zoom (fills the screen, "
+                      "aspect-correct, cropping the overflow: top/bottom on wide phones)");
 REXCVAR_DEFINE_STRING(renut_present_mode, "mailbox", "Nuts&Bolts/Graphics",
                       "With renut_vsync on: fifo (each frame queued for its refresh) or mailbox (the newest frame "
                       "replaces a waiting one: lower latency; FIFO where the display does not offer it)")
@@ -99,7 +108,9 @@ void ApplyVsync(VideoState &s) {
   static bool applied_mailbox = false;
   static plume::RenderSwapChain *applied_to = nullptr;
   const bool vsync = REXCVAR_GET(renut_vsync);
-  const bool mailbox = REXCVAR_GET(renut_present_mode) == "mailbox";
+  // android-port (2026-11-29): with mk9_fps_cap the presents are paced (PaceToCap) and FIFO shows each one for a whole
+  // number of refreshes: mailbox could replace a paced frame with a newer one and break the even cadence.
+  const bool mailbox = REXCVAR_GET(renut_present_mode) == "mailbox" && REXCVAR_GET(mk9_fps_cap) <= 0;
   if (vsync == applied && mailbox == applied_mailbox && applied_to == s.swap_chain.get())
     return;
 #if defined(__ANDROID__)
@@ -122,9 +133,35 @@ void ApplyVsync(VideoState &s) {
 // was dropped) makes a new swapchain on the current window. The event watch only sets a flag: it may run on SDL's or
 // Android's thread, and must not take the renderer's lock.
 std::atomic<bool> g_android_background{false};
+// The window's safe area (display cut-out, system bars and gesture insets as SDL reports them) as fractions of
+// the window: left, top, right, bottom. Written by the event watch, read at present.
+std::atomic<float> g_safe_inset[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+// The surface changed size (rotation, split screen, fold): the next present rebuilds the swapchain.
+std::atomic<bool> g_android_surface_changed{false};
+
+void UpdateSafeInsets(SDL_Window *w) {
+  int ww = 0, wh = 0;
+  SDL_Rect safe{};
+  if (!w || !SDL_GetWindowSize(w, &ww, &wh) || ww <= 0 || wh <= 0 || !SDL_GetWindowSafeArea(w, &safe) ||
+      safe.w <= 0 || safe.h <= 0) {
+    return;
+  }
+  g_safe_inset[0].store(float(safe.x) / float(ww), std::memory_order_relaxed);
+  g_safe_inset[1].store(float(safe.y) / float(wh), std::memory_order_relaxed);
+  g_safe_inset[2].store(float(ww - safe.x - safe.w) / float(ww), std::memory_order_relaxed);
+  g_safe_inset[3].store(float(wh - safe.y - safe.h) / float(wh), std::memory_order_relaxed);
+}
 
 bool SDLCALL AndroidLifecycleWatch(void *, SDL_Event *event) {
   switch (event->type) {
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+      UpdateSafeInsets(SDL_GetWindowFromID(event->window.windowID));
+      break;
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+      UpdateSafeInsets(SDL_GetWindowFromID(event->window.windowID));
+      g_android_surface_changed.store(true, std::memory_order_release);
+      break;
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
     case SDL_EVENT_DID_ENTER_BACKGROUND:
       g_android_background.store(true, std::memory_order_release);
@@ -150,6 +187,27 @@ plume::RenderWindow CurrentAndroidWindow() {
       SDL_GetPointerProperty(SDL_GetWindowProperties(w), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
 }
 
+// mk9_fps_cap on a 90/120 Hz panel: tell the compositor the content is a fixed-rate source
+// (ANativeWindow_setFrameRate, API 30; looked up at run time for minSdk 29) so the panel runs at a multiple of the
+// cap and every paced frame stays up for the same number of refreshes.
+void ApplyAndroidFrameRate(ANativeWindow *window) {
+  if (!window)
+    return;
+  using SetFrameRate = int32_t (*)(ANativeWindow *, float, int8_t);
+  static const SetFrameRate set_frame_rate = [] {
+    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    return lib ? reinterpret_cast<SetFrameRate>(dlsym(lib, "ANativeWindow_setFrameRate")) : nullptr;
+  }();
+  const int32_t cap = REXCVAR_GET(mk9_fps_cap);
+  if (!set_frame_rate) {
+    RGPU_INFO("Frame rate hint: ANativeWindow_setFrameRate unavailable (Android < 11)");
+    return;
+  }
+  // 1 = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE; 0 Hz = no preference (uncapped).
+  const int32_t result = set_frame_rate(window, cap > 0 ? float(cap) : 0.0f, int8_t(1));
+  RGPU_INFO("Frame rate hint: {} Hz fixed source -> {}", cap, result);
+}
+
 void DropSwapChainLocked(VideoState &s, const char *why) {
   if (s.list_open)
     detail::SubmitAndAdvance(s, nullptr, nullptr);
@@ -171,7 +229,16 @@ bool AndroidSurfaceLocked(VideoState &s) {
   if (s.swap_chain && (!current || current != s.swap_window))
     DropSwapChainLocked(s, current ? "new window" : "app in the background");
   if (!s.swap_chain && current) {
+    {
+      int count = 0;
+      if (SDL_Window **windows = SDL_GetWindows(&count)) {
+        if (count > 0)
+          UpdateSafeInsets(windows[0]);
+        SDL_free(windows);
+      }
+    }
     s.swap_window = current;
+    ApplyAndroidFrameRate(static_cast<ANativeWindow *>(current));
     if (detail::CreateSwapChainLocked(s) && s.swap_chain)
       RGPU_INFO("Swapchain: made for the app's window ({}x{})", s.swap_chain->getWidth(), s.swap_chain->getHeight());
     else
@@ -193,38 +260,55 @@ void RebuildSwapChain(VideoState &s) {
   }
 }
 
-// The most of the game's frame trimmed off either axis to fill the output.
-constexpr float kMaxTrim = 0.15f;
-
 struct FrameFit {
   plume::RenderViewport viewport;
   float visible[2] = {1.0f, 1.0f};  // the share of the frame shown on each axis
 };
 
-// The frame fills the output (a window that is not the frame's shape, say a
-// maximized one) without bars: it covers it, keeping its proportions, and the
-// part that overflows is trimmed evenly from both edges. Past kMaxTrim, the
-// rest is fitted with bars.
+// The game's picture is 16:9 (the 360's display aspect, whatever the size of the buffer it is drawn in).
+constexpr float kGameAspect = 16.0f / 9.0f;
+
+// display_mode (android-port 2026-11-29): where the 16:9 picture goes on an output of any shape.
+//   fit      the whole picture, aspect-correct, as large as fits the SAFE area (cut-out / gesture insets excluded),
+//            centred in it; the rest is black (pillarbox on 19.5:9 / 20:9 phones, letterbox on 4:3 tablets).
+//   stretch  the whole output, distorted.
+//   zoom     covers the whole output, aspect-correct; the overflow is cropped evenly (top/bottom on wide phones,
+//            left/right on 4:3 tablets).
 FrameFit FitFrame(uint32_t out_w, uint32_t out_h, uint32_t src_w, uint32_t src_h) {
   FrameFit fit;
   fit.viewport = plume::RenderViewport(0.0f, 0.0f, float(out_w), float(out_h));
   if (src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0)
     return fit;
-  const float out_aspect = float(out_w) / float(out_h);
-  float src_aspect = float(src_w) / float(src_h);
-  if (src_aspect > out_aspect) {
-    fit.visible[0] = std::max(out_aspect / src_aspect, 1.0f - kMaxTrim);
-    src_aspect *= fit.visible[0];
-  } else {
-    fit.visible[1] = std::max(src_aspect / out_aspect, 1.0f - kMaxTrim);
-    src_aspect /= fit.visible[1];
+  const std::string &mode = REXCVAR_GET(display_mode);
+  if (mode == "stretch")
+    return fit;
+  const float ow = float(out_w), oh = float(out_h);
+  if (mode == "zoom") {
+    const float out_aspect = ow / oh;
+    if (kGameAspect < out_aspect)
+      fit.visible[1] = kGameAspect / out_aspect;  // wider screen: crop top/bottom
+    else
+      fit.visible[0] = out_aspect / kGameAspect;  // narrower screen: crop the sides
+    return fit;
   }
-  float w = float(out_w), h = float(out_h);
-  if (src_aspect > out_aspect)
-    h = w / src_aspect;
+  // fit: inside the safe area.
+  float l = 0, t = 0, r = 0, b = 0;
+#if defined(__ANDROID__)
+  l = std::clamp(g_safe_inset[0].load(std::memory_order_relaxed), 0.0f, 0.45f) * ow;
+  t = std::clamp(g_safe_inset[1].load(std::memory_order_relaxed), 0.0f, 0.45f) * oh;
+  r = std::clamp(g_safe_inset[2].load(std::memory_order_relaxed), 0.0f, 0.45f) * ow;
+  b = std::clamp(g_safe_inset[3].load(std::memory_order_relaxed), 0.0f, 0.45f) * oh;
+#endif
+  const float aw = ow - l - r, ah = oh - t - b;
+  float w = aw, h = ah;
+  if (aw / ah > kGameAspect)
+    w = ah * kGameAspect;
   else
-    w = h * src_aspect;
-  fit.viewport = plume::RenderViewport((float(out_w) - w) * 0.5f, (float(out_h) - h) * 0.5f, w, h);
+    h = aw / kGameAspect;
+  // Whole pixels: no half-pixel seam at the bar edges.
+  w = std::floor(w);
+  h = std::floor(h);
+  fit.viewport = plume::RenderViewport(std::floor(l + (aw - w) * 0.5f), std::floor(t + (ah - h) * 0.5f), w, h);
   return fit;
 }
 
@@ -545,7 +629,12 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     }
   }
   ApplyVsync(s);
-  if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
+  bool surface_changed = false;
+#if defined(__ANDROID__)
+  surface_changed = g_android_surface_changed.exchange(false, std::memory_order_acq_rel);
+#endif
+  if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel) ||
+      surface_changed)
     RebuildSwapChain(s);
   UpdateGammaRampLocked(s);  // sa2-nx (2026-10-20): before the capture and the scan-out, which both apply it
   ServeCaptureLocked(s, image);  // banjo-nx: test captures (banjo_renut_capture.h)
@@ -714,10 +803,22 @@ void PaceToCap() {
   const auto now = std::chrono::steady_clock::now();
   if (next.time_since_epoch().count() != 0 && now < next) {
     render_thread::WaitScope wait;
+#if defined(__ANDROID__) || defined(__linux__)
+    // Absolute deadline on CLOCK_MONOTONIC (steady_clock's clock on bionic/glibc): no drift from relative sleeps.
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
+    timespec ts{time_t(ns / 1'000'000'000LL), long(ns % 1'000'000'000LL)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+    }
+#else
     std::this_thread::sleep_until(next);
+#endif
   }
-  // Late frames do not bank time: the next deadline counts from now when this one was missed.
-  next = std::max(next + period, std::chrono::steady_clock::now());
+  // Fixed cadence: the next deadline is one period after this one. A frame later than half a period does not bank
+  // time (no burst of catch-up frames): the cadence restarts from now. The cap only ever delays a frame that comes
+  // EARLY: content the game itself presents slower (MK9's cinematics and movies at 30) passes through at its own
+  // interval, untouched (each 33 ms present finds its deadline already past and does not sleep).
+  const auto after = std::chrono::steady_clock::now();
+  next = (next.time_since_epoch().count() == 0 || after > next + period / 2) ? after + period : next + period;
 }
 } // namespace
 

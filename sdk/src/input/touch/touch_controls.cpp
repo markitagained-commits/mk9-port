@@ -1,12 +1,14 @@
 /**
  * @file        input/touch/touch_controls.cpp
- * @brief       On-screen Xbox 360 pad: layout, hit testing, multitouch, macros, sequences, XInput state
+ * @brief       On-screen Xbox 360 pad: floating stick, layout, hit testing, multitouch, macros, XInput state
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
  */
 
 #include <rex/input/touch/touch_controls.h>
+
+#include "touch_geometry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -32,6 +34,10 @@ REXCVAR_DEFINE_INT32(touch_controls_scale, 100, "Input", "On-screen pad size in 
 REXCVAR_DEFINE_INT32(touch_controls_stick_deadzone, 15, "Input",
                      "On-screen stick dead zone in percent of its radius")
     .range(0, 60);
+REXCVAR_DEFINE_INT32(touch_controls_diagonal_bias, 6, "Input",
+                     "On-screen stick: degrees added to each diagonal sector (taken from the straight ones), so "
+                     "down-forward / down-back are easier to hold")
+    .range(0, 20);
 REXCVAR_DEFINE_BOOL(touch_controls_haptics, true, "Input", "A short vibration on every on-screen press");
 
 namespace rex::input::touch {
@@ -117,23 +123,22 @@ const char* KindName(ControlKind k) {
     case ControlKind::kDpad: return "dpad";
     case ControlKind::kSequence: return "sequence";
     case ControlKind::kFlip: return "flip";
+    case ControlKind::kFloatStick: return "floatstick";
     case ControlKind::kButton:
     default: return "button";
   }
 }
 
-uint16_t DpadBits(float dx, float dy, float r) {
-  // 8-way: a direction counts once the finger is a third of the radius out along it, so diagonals hold two.
-  const float t = r * 0.33f;
-  uint16_t bits = 0;
-  if (dy < -t) bits |= X_INPUT_GAMEPAD_DPAD_UP;
-  if (dy > t) bits |= X_INPUT_GAMEPAD_DPAD_DOWN;
-  if (dx < -t) bits |= X_INPUT_GAMEPAD_DPAD_LEFT;
-  if (dx > t) bits |= X_INPUT_GAMEPAD_DPAD_RIGHT;
-  return bits;
-}
-
 bool Slides(ControlKind k) { return k == ControlKind::kButton; }
+bool IsStick(ControlKind k) { return k == ControlKind::kFloatStick || k == ControlKind::kDpad; }
+
+geometry::StickParams StickParamsNow() {
+  geometry::StickParams p;
+  p.dead = float(REXCVAR_GET(touch_controls_stick_deadzone)) / 100.0f;
+  p.release_dead = p.dead * 0.8f;
+  p.diagonal_bias = float(REXCVAR_GET(touch_controls_diagonal_bias));
+  return p;
+}
 }  // namespace
 
 bool TouchControlsEnabled() { return REXCVAR_GET(touch_controls) != "off"; }
@@ -143,41 +148,57 @@ TouchControls& TouchControls::Get() {
   return instance;
 }
 
-TouchControls::TouchControls() : controls_(DefaultLayout()) {}
+TouchControls::TouchControls() : controls_(DefaultLayout()) { playing_.reserve(16); }
 
 std::vector<TouchControls::Control> TouchControls::DefaultLayout() {
-  // Landscape phone (16:9 to 21:9): movement under the left thumb, the face buttons in the Xbox diamond under the
-  // right thumb, shoulders and triggers above them, Back/Start at the top centre, a two-trigger macro and the facing
-  // flip. Fractions of the window height; left controls measured from the left edge, right ones from the right edge.
-  auto make = [](ControlKind kind, std::string label, uint16_t buttons, uint8_t triggers, bool right, float x, float y,
-                 float r) {
+  // Landscape phone, fighting-game layout. Sizes and offsets are written in pixels of a 1080-pixel-high screen
+  // (Galaxy A16: 2340x1080) and stored as fractions of the height, so they scale with the panel and with
+  // touch_controls_scale. Offsets are from the edges of the SAFE area (cut-out / gesture insets excluded).
+  constexpr float k = 1.0f / 1080.0f;
+  auto button = [&](const char* label, const char* sub, uint32_t accent, uint16_t buttons, uint8_t triggers,
+                    HAnchor side, bool bottom, float x, float y, float r) {
     Control c;
-    c.kind = kind;
-    c.label = std::move(label);
+    c.kind = ControlKind::kButton;
+    c.label = label;
+    c.sublabel = sub;
+    c.accent = accent;
     c.buttons = buttons;
     c.triggers = triggers;
-    c.right_side = right;
-    c.nx = x;
-    c.ny = y;
-    c.nr = r;
+    c.side = side;
+    c.bottom = bottom;
+    c.nx = x * k;
+    c.ny = y * k;
+    c.nr = r * k;
     return c;
   };
+  Control stick;
+  stick.kind = ControlKind::kFloatStick;
+  stick.side = HAnchor::kLeft;
+  stick.bottom = true;
+  stick.nx = 300 * k;  // resting place (drawn faint while no finger is on the stick)
+  stick.ny = 300 * k;
+  stick.nr = 140 * k;  // base radius: full deflection 140 px from where the thumb landed
+  stick.zone = 0.45f;  // any finger landing on the left 45 % of the screen (not on a button) is the stick
+  constexpr HAnchor R = HAnchor::kRight, C = HAnchor::kCenter;
   return {
-      make(ControlKind::kStick, "", 0, 0, false, 0.26f, 0.68f, 0.17f),
-      make(ControlKind::kDpad, "", 0, 0, false, 0.62f, 0.80f, 0.10f),
-      make(ControlKind::kButton, "A", X_INPUT_GAMEPAD_A, 0, true, 0.30f, 0.82f, 0.075f),
-      make(ControlKind::kButton, "B", X_INPUT_GAMEPAD_B, 0, true, 0.15f, 0.67f, 0.075f),
-      make(ControlKind::kButton, "X", X_INPUT_GAMEPAD_X, 0, true, 0.45f, 0.67f, 0.075f),
-      make(ControlKind::kButton, "Y", X_INPUT_GAMEPAD_Y, 0, true, 0.30f, 0.52f, 0.075f),
-      make(ControlKind::kButton, "LB", X_INPUT_GAMEPAD_LEFT_SHOULDER, 0, false, 0.16f, 0.30f, 0.065f),
-      make(ControlKind::kButton, "LT", 0, kLT, false, 0.16f, 0.13f, 0.065f),
-      make(ControlKind::kButton, "RB", X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0, true, 0.16f, 0.30f, 0.065f),
-      make(ControlKind::kButton, "RT", 0, kRT, true, 0.16f, 0.13f, 0.065f),
+      stick,
+      // Face buttons: the Xbox diamond, 168 px wide, 135 px from the diamond centre (23 px gaps), bottom right.
+      // MK9 (360 default): X Front Punch, Y Back Punch, A Front Kick, B Back Kick.
+      button("Y", "BP", 0xF2C230, X_INPUT_GAMEPAD_Y, 0, R, true, 259, 394, 84),
+      button("X", "FP", 0x3C8DE6, X_INPUT_GAMEPAD_X, 0, R, true, 394, 259, 84),
+      button("B", "BK", 0xE5483F, X_INPUT_GAMEPAD_B, 0, R, true, 124, 259, 84),
+      button("A", "FK", 0x5DC21E, X_INPUT_GAMEPAD_A, 0, R, true, 259, 124, 84),
+      // Block: big, left of the diamond, low.
+      button("RT", "BLOCK", 0, 0, kRT, R, true, 610, 150, 100),
+      // Shoulders: smaller, above.
+      button("LT", "ENH", 0, 0, kLT, R, true, 640, 380, 62),
+      button("LB", "THROW", 0, X_INPUT_GAMEPAD_LEFT_SHOULDER, 0, R, true, 440, 520, 62),
+      button("RB", "FLIP", 0, X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0, R, true, 100, 540, 62),
       // Both triggers in one tap (MK9's X-ray input on the 360 pad, with a full meter).
-      make(ControlKind::kButton, "LT+RT", 0, kLT | kRT, true, 0.36f, 0.20f, 0.06f),
-      make(ControlKind::kFlip, "<>", 0, 0, false, 0.40f, 0.22f, 0.05f),
-      make(ControlKind::kButton, "Back", X_INPUT_GAMEPAD_BACK, 0, false, 0.62f, 0.10f, 0.05f),
-      make(ControlKind::kButton, "Start", X_INPUT_GAMEPAD_START, 0, true, 0.62f, 0.10f, 0.05f),
+      button("LT+RT", "X-RAY", 0, 0, kLT | kRT, R, true, 270, 650, 50),
+      // Menu buttons, small, top centre.
+      button("Back", "", 0, X_INPUT_GAMEPAD_BACK, 0, C, false, -95, 62, 46),
+      button("Start", "", 0, X_INPUT_GAMEPAD_START, 0, C, false, 95, 62, 46),
   };
 }
 
@@ -186,43 +207,80 @@ void TouchControls::SetPressFeedback(std::function<void()> feedback) {
   feedback_ = std::move(feedback);
 }
 
-void TouchControls::Layout(float width, float height) {
+void TouchControls::Layout(float width, float height, float inset_left, float inset_top, float inset_right,
+                           float inset_bottom) {
   std::lock_guard lock(mutex_);
   const float scale = float(REXCVAR_GET(touch_controls_scale)) / 100.0f;
-  if (width == width_ && height == height_ && scale == applied_scale_) return;
+  if (width == width_ && height == height_ && scale == applied_scale_ && inset_left == inset_l_ &&
+      inset_top == inset_t_ && inset_right == inset_r_ && inset_bottom == inset_b_) {
+    return;
+  }
   width_ = width;
   height_ = height;
+  inset_l_ = std::max(0.0f, inset_left);
+  inset_t_ = std::max(0.0f, inset_top);
+  inset_r_ = std::max(0.0f, inset_right);
+  inset_b_ = std::max(0.0f, inset_bottom);
   applied_scale_ = scale;
   RecomputeLocked();
+}
+
+bool TouchControls::HasLayout() {
+  std::lock_guard lock(mutex_);
+  return width_ > 0 && height_ > 0;
+}
+
+float TouchControls::LayoutWidth() {
+  std::lock_guard lock(mutex_);
+  return width_;
 }
 
 void TouchControls::RecomputeLocked() {
   const float h = height_;
   const float s = applied_scale_ > 0 ? applied_scale_ : 1.0f;
+  const float left = inset_l_, right = width_ - inset_r_, top = inset_t_, bottom = height_ - inset_b_;
   for (auto& c : controls_) {
-    // Positions scale around the corner the control belongs to, so a bigger pad grows inwards.
-    const float cx = c.nx * h * s;
-    c.x = c.right_side ? width_ - cx : cx;
-    c.y = c.ny > 0.5f ? h - (1.0f - c.ny) * h * s : c.ny * h * s;
+    // Offsets scale away from the edge the control is anchored to, so a bigger pad grows inwards.
+    const float ox = c.nx * h * s, oy = c.ny * h * s;
+    switch (c.side) {
+      case HAnchor::kLeft: c.x = left + ox; break;
+      case HAnchor::kRight: c.x = right - ox; break;
+      case HAnchor::kCenter: c.x = (left + right) * 0.5f + ox; break;
+    }
+    c.y = c.bottom ? bottom - oy : top + oy;
     c.r = c.nr * h * s;
+    c.zone_right = c.kind == ControlKind::kFloatStick ? std::max(left + c.r, c.zone * width_) : 0;
   }
+  ClearFingersLocked();
 }
 
-int TouchControls::HitTest(float x, float y) const {
-  // The control whose (enlarged, fat-finger) circle holds the point, nearest relative to its size.
+int TouchControls::ButtonAt(float x, float y) const {
+  // The button whose (enlarged, fat-finger) circle holds the point, nearest relative to its size: neighbours'
+  // enlarged circles overlap, so there is no dead gap when a thumb rolls from one button to the next.
   int best = -1;
   float best_d = 0;
   for (size_t i = 0; i < controls_.size(); ++i) {
     const auto& c = controls_[i];
+    if (c.kind == ControlKind::kFloatStick || c.r <= 0) continue;
     const float dx = x - c.x, dy = y - c.y;
     const float d = std::sqrt(dx * dx + dy * dy) / c.r;
-    const float reach = c.kind == ControlKind::kStick ? 1.6f : 1.25f;
+    const float reach = c.kind == ControlKind::kStick ? 1.6f : 1.2f;
     if (d <= reach && (best < 0 || d < best_d)) {
       best = int(i);
       best_d = d;
     }
   }
   return best;
+}
+
+int TouchControls::HitTest(float x, float y) const {
+  const int button = ButtonAt(x, y);
+  if (button >= 0) return button;
+  for (size_t i = 0; i < controls_.size(); ++i) {
+    const auto& c = controls_[i];
+    if (c.kind == ControlKind::kFloatStick && x <= c.zone_right) return int(i);
+  }
+  return -1;
 }
 
 bool TouchControls::VisibleLocked() const {
@@ -237,12 +295,16 @@ bool TouchControls::Visible() {
   return VisibleLocked();
 }
 
+void TouchControls::ClearFingersLocked() {
+  for (auto& f : fingers_) f = Finger{};
+}
+
 void TouchControls::SetPhysicalPadCount(int count) {
   std::lock_guard lock(mutex_);
   if (count != physical_pads_) {
     physical_pads_ = count;
     if (!VisibleLocked()) {
-      fingers_.clear();
+      ClearFingersLocked();
       playing_.clear();
     }
   }
@@ -250,61 +312,120 @@ void TouchControls::SetPhysicalPadCount(int count) {
 
 float TouchControls::Opacity() const { return float(REXCVAR_GET(touch_controls_opacity)) / 100.0f; }
 
-void TouchControls::PressedLocked(int control) {
-  if (control < 0) return;
+bool TouchControls::PressedLocked(int control) {
+  if (control < 0) return false;
   const Control& c = controls_[control];
   if (c.kind == ControlKind::kSequence) {
-    playing_.push_back(Playing{&c, std::chrono::steady_clock::now(), facing_});
+    if (playing_.size() < playing_.capacity()) playing_.push_back(Playing{&c, std::chrono::steady_clock::now(), facing_});
   } else if (c.kind == ControlKind::kFlip) {
     facing_ = -facing_;
+  } else if (IsStick(c.kind) || c.kind == ControlKind::kStick) {
+    return false;  // no tick for the stick landing, only for buttons
   }
-  if (feedback_ && REXCVAR_GET(touch_controls_haptics)) feedback_();
+  return REXCVAR_GET(touch_controls_haptics);
+}
+
+TouchControls::Finger* TouchControls::FindFinger(uint32_t id) {
+  for (auto& f : fingers_) {
+    if (f.used && f.id == id) return &f;
+  }
+  return nullptr;
+}
+
+void TouchControls::UpdateStickLocked(Finger& f) {
+  if (f.control < 0) return;
+  const Control& c = controls_[f.control];
+  if (c.kind == ControlKind::kFloatStick) {
+    // The base follows a finger dragged past its rim, so a reversal (forward -> back) is always one radius away.
+    float dx = f.x - f.cx, dy = f.y - f.cy;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len > c.r && len > 0) {
+      const float pull = (len - c.r) / len;
+      f.cx += dx * pull;
+      f.cy += dy * pull;
+      dx = f.x - f.cx;
+      dy = f.y - f.cy;
+    }
+    f.sector = geometry::StickSector(dx, dy, c.r, f.sector, StickParamsNow());
+  } else if (c.kind == ControlKind::kDpad) {
+    f.sector = geometry::StickSector(f.x - c.x, f.y - c.y, c.r, f.sector, StickParamsNow());
+  }
+}
+
+bool TouchControls::OwnsPointer(uint32_t pointer_id) {
+  std::lock_guard lock(mutex_);
+  const Finger* f = FindFinger(pointer_id);
+  return f && f->control >= 0;
 }
 
 bool TouchControls::HandleTouch(uint32_t pointer_id, int action, float x, float y) {
-  std::lock_guard lock(mutex_);
-  if (!VisibleLocked() || height_ <= 0) {
-    fingers_.clear();
-    return false;
-  }
-  switch (action) {
-    case kActionDown: {
-      const int hit = HitTest(x, y);
-      fingers_[pointer_id] = Finger{hit, x, y};
-      PressedLocked(hit);
-      return hit >= 0;
+  bool tick = false;
+  bool owned = false;
+  std::function<void()>* feedback = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    if (!VisibleLocked() || height_ <= 0) {
+      ClearFingersLocked();
+      return false;
     }
-    case kActionMove: {
-      auto it = fingers_.find(pointer_id);
-      if (it == fingers_.end()) return false;
-      Finger& f = it->second;
-      f.x = x;
-      f.y = y;
-      // Slide: a finger on a button (or macro, or nothing) that moves onto another button presses that one and lets
-      // go of the first. The stick, the d-pad, sequences and flip keep their finger until it lifts.
-      if (f.control < 0 || Slides(controls_[f.control].kind)) {
-        const int hit = HitTest(x, y);
-        if (hit != f.control && (hit < 0 || Slides(controls_[hit].kind))) {
-          f.control = hit;
-          PressedLocked(hit);
+    switch (action) {
+      case kActionDown: {
+        Finger* f = FindFinger(pointer_id);
+        if (!f) {
+          for (auto& slot : fingers_) {
+            if (!slot.used) {
+              f = &slot;
+              break;
+            }
+          }
         }
+        if (!f) return false;  // more than kMaxFingers fingers: ignored
+        const int hit = HitTest(x, y);
+        *f = Finger{true, pointer_id, hit, x, y, x, y, -1};
+        UpdateStickLocked(*f);
+        tick = PressedLocked(hit);
+        owned = hit >= 0;
+        break;
       }
-      return f.control >= 0;
+      case kActionMove: {
+        Finger* f = FindFinger(pointer_id);
+        if (!f) return false;
+        f->x = x;
+        f->y = y;
+        // Slide: a finger on a button (or on nothing outside the stick zone) that moves onto another button
+        // presses that one and lets go of the first. The stick keeps its finger until it lifts.
+        if (f->control < 0 || Slides(controls_[f->control].kind)) {
+          const int hit = ButtonAt(x, y);
+          if (hit != f->control && (hit < 0 || Slides(controls_[hit].kind))) {
+            f->control = hit;
+            tick = PressedLocked(hit);
+          }
+        } else {
+          UpdateStickLocked(*f);
+        }
+        owned = f->control >= 0;
+        break;
+      }
+      case kActionUp:
+      case kActionCancel:
+      default: {
+        Finger* f = FindFinger(pointer_id);
+        if (!f) return false;
+        owned = f->control >= 0;
+        *f = Finger{};  // a lifted stick finger re-centres (neutral) at once
+        break;
+      }
     }
-    case kActionUp:
-    case kActionCancel:
-    default: {
-      auto it = fingers_.find(pointer_id);
-      const bool had = it != fingers_.end() && it->second.control >= 0;
-      if (it != fingers_.end()) fingers_.erase(it);
-      return had;
-    }
+    if (tick && feedback_) feedback = &feedback_;
   }
+  // The haptic call (JNI on Android) runs outside the lock so a poll from the game never waits on it.
+  if (feedback) (*feedback)();
+  return owned;
 }
 
 void TouchControls::ReleaseAll() {
   std::lock_guard lock(mutex_);
-  fingers_.clear();
+  ClearFingersLocked();
   playing_.clear();
 }
 
@@ -316,17 +437,25 @@ X_INPUT_GAMEPAD TouchControls::Snapshot() {
   uint16_t buttons = 0;
   uint8_t triggers = 0;
   float lx = 0, ly = 0;
-  for (const auto& [id, f] : fingers_) {
-    (void)id;
-    if (f.control < 0) continue;
+  for (const Finger& f : fingers_) {
+    if (!f.used || f.control < 0) continue;
     const Control& c = controls_[f.control];
     switch (c.kind) {
       case ControlKind::kButton:
         buttons |= c.buttons;
         triggers |= c.triggers;
         break;
+      case ControlKind::kFloatStick:
+        // 8-way: the same direction as the d-pad AND as the left stick at full tilt (diagonals on both axes),
+        // so the game sees one consistent direction whichever it reads.
+        if (f.sector >= 0) {
+          buttons |= geometry::kSectorDpad[f.sector];
+          lx = float(geometry::kSectorX[f.sector]);
+          ly = float(geometry::kSectorY[f.sector]);
+        }
+        break;
       case ControlKind::kDpad:
-        buttons |= DpadBits(f.x - c.x, f.y - c.y, c.r);
+        if (f.sector >= 0) buttons |= geometry::kSectorDpad[f.sector];
         break;
       case ControlKind::kStick: {
         float dx = (f.x - c.x) / c.r, dy = (f.y - c.y) / c.r;
@@ -373,38 +502,58 @@ X_INPUT_GAMEPAD TouchControls::Snapshot() {
   return pad;
 }
 
-std::vector<DrawItem> TouchControls::DrawItems() {
+void TouchControls::DrawItems(DrawList& out) {
   std::lock_guard lock(mutex_);
-  std::vector<DrawItem> items;
-  if (!VisibleLocked() || height_ <= 0) return items;
-  items.reserve(controls_.size());
-  for (size_t i = 0; i < controls_.size(); ++i) {
+  out.count = 0;
+  if (!VisibleLocked() || height_ <= 0) return;
+  const float safe_l = inset_l_, safe_r = width_ - inset_r_, safe_t = inset_t_, safe_b = height_ - inset_b_;
+  for (size_t i = 0; i < controls_.size() && out.count < out.items.size(); ++i) {
     const Control& c = controls_[i];
-    DrawItem d{c.kind, c.label, c.x, c.y, c.r, c.x, c.y, false, 0};
+    DrawItem d{c.kind, c.label.c_str(), c.sublabel.c_str(), c.accent, c.x, c.y, c.r, c.x, c.y, false, false, 0};
     if (c.kind == ControlKind::kFlip) d.label = facing_ > 0 ? "P1>" : "<P1";
-    for (const auto& [id, f] : fingers_) {
-      (void)id;
-      if (f.control != int(i)) continue;
-      d.pressed = true;
-      if (c.kind == ControlKind::kStick) {
-        float dx = f.x - c.x, dy = f.y - c.y;
-        const float len = std::sqrt(dx * dx + dy * dy);
-        if (len > c.r) {
-          dx *= c.r / len;
-          dy *= c.r / len;
+    bool any = false;
+    for (const Finger& f : fingers_) {
+      if (!f.used || f.control != int(i)) continue;
+      if (c.kind == ControlKind::kFloatStick) {
+        if (any) continue;  // one base drawn (a second finger in the zone is the same stick)
+        any = true;
+        // The base is drawn inside the safe area; the knob keeps its offset from the real centre.
+        const float bx = std::clamp(f.cx, safe_l + c.r, std::max(safe_l + c.r, safe_r - c.r));
+        const float by = std::clamp(f.cy, safe_t + c.r, std::max(safe_t + c.r, safe_b - c.r));
+        float kx = f.x - f.cx, ky = f.y - f.cy;
+        const float len = std::sqrt(kx * kx + ky * ky);
+        if (len > c.r && len > 0) {
+          kx *= c.r / len;
+          ky *= c.r / len;
         }
-        d.knob_x = c.x + dx;
-        d.knob_y = c.y + dy;
-      } else if (c.kind == ControlKind::kDpad) {
-        d.dpad_bits |= DpadBits(f.x - c.x, f.y - c.y, c.r);
+        d.x = bx;
+        d.y = by;
+        d.knob_x = bx + kx;
+        d.knob_y = by + ky;
+        d.pressed = true;
+        if (f.sector >= 0) d.dpad_bits = geometry::kSectorDpad[f.sector];
+      } else {
+        d.pressed = true;
+        if (c.kind == ControlKind::kStick) {
+          float dx = f.x - c.x, dy = f.y - c.y;
+          const float len = std::sqrt(dx * dx + dy * dy);
+          if (len > c.r) {
+            dx *= c.r / len;
+            dy *= c.r / len;
+          }
+          d.knob_x = c.x + dx;
+          d.knob_y = c.y + dy;
+        } else if (c.kind == ControlKind::kDpad && f.sector >= 0) {
+          d.dpad_bits |= geometry::kSectorDpad[f.sector];
+        }
       }
     }
+    if (c.kind == ControlKind::kFloatStick && !any) d.idle = true;
     for (const auto& p : playing_) {
       if (p.control == &c) d.pressed = true;
     }
-    items.push_back(d);
+    out.items[out.count++] = d;
   }
-  return items;
 }
 
 bool TouchControls::LoadLayout(const std::filesystem::path& path, std::string* error) {
@@ -435,15 +584,30 @@ bool TouchControls::LoadLayout(const std::filesystem::path& path, std::string* e
     Control c;
     const std::string kind = (*t)["kind"].value_or(std::string("button"));
     c.kind = kind == "stick" ? ControlKind::kStick
+             : kind == "floatstick" ? ControlKind::kFloatStick
              : kind == "dpad" ? ControlKind::kDpad
              : kind == "sequence" ? ControlKind::kSequence
              : kind == "flip" ? ControlKind::kFlip
                               : ControlKind::kButton;
     c.label = (*t)["label"].value_or(std::string());
-    c.right_side = (*t)["side"].value_or(std::string("left")) == "right";
+    c.sublabel = (*t)["sublabel"].value_or(std::string());
+    c.accent = uint32_t((*t)["accent"].value_or(int64_t(0))) & 0xFFFFFFu;
+    const std::string side = (*t)["side"].value_or(std::string("left"));
+    c.side = side == "right" ? HAnchor::kRight : side == "center" ? HAnchor::kCenter : HAnchor::kLeft;
     c.nx = float((*t)["x"].value_or(0.2));
-    c.ny = float((*t)["y"].value_or(0.5));
+    const float y = float((*t)["y"].value_or(0.5));
     c.nr = float((*t)["r"].value_or(0.07));
+    c.zone = float((*t)["zone"].value_or(0.45));
+    // anchor = "top" | "bottom": y is the distance from that edge of the safe area. Without it (older files),
+    // y is the position from the top, and a control below the middle keeps its distance from the bottom.
+    const std::string anchor = (*t)["anchor"].value_or(std::string());
+    if (anchor == "top" || anchor == "bottom") {
+      c.bottom = anchor == "bottom";
+      c.ny = y;
+    } else {
+      c.bottom = y > 0.5f;
+      c.ny = c.bottom ? 1.0f - y : y;
+    }
     if (c.kind == ControlKind::kButton) {
       int8_t fwd = 0;
       const std::string press = (*t)["press"].value_or(c.label);
@@ -468,9 +632,10 @@ bool TouchControls::LoadLayout(const std::filesystem::path& path, std::string* e
     }
     loaded.push_back(std::move(c));
   }
+  if (loaded.size() > kMaxControls) return fail("more than 32 controls");
   std::lock_guard lock(mutex_);
   controls_ = std::move(loaded);
-  fingers_.clear();
+  ClearFingersLocked();
   playing_.clear();
   RecomputeLocked();
   return true;
@@ -480,13 +645,20 @@ bool TouchControls::SaveLayout(const std::filesystem::path& path) const {
   std::ostringstream out;
   {
     std::lock_guard lock(mutex_);
-    out << "# On-screen pad layout (rex/input/touch/touch_controls.h). x, y, r: fractions of the screen height; x from\n"
-           "# the left edge (side = \"left\") or the right edge (side = \"right\"), y from the top.\n";
+    out << "# On-screen pad layout (rex/input/touch/touch_controls.h). x, y, r: fractions of the screen height,\n"
+           "# measured inside the safe area: x from the left / right edge (side = \"left\" / \"right\") or signed from\n"
+           "# the centre (side = \"center\"), y from the top / bottom edge (anchor). floatstick: x, y = resting place,\n"
+           "# r = base radius, zone = fraction of the screen width where a finger spawns the stick.\n";
     for (const Control& c : controls_) {
       out << "\n[[control]]\nkind = \"" << KindName(c.kind) << "\"\n";
       out << "label = " << toml::value<std::string>(c.label) << "\n";
-      out << "side = \"" << (c.right_side ? "right" : "left") << "\"\n";
+      if (!c.sublabel.empty()) out << "sublabel = " << toml::value<std::string>(c.sublabel) << "\n";
+      if (c.accent) out << "accent = " << c.accent << "\n";
+      out << "side = \""
+          << (c.side == HAnchor::kRight ? "right" : c.side == HAnchor::kCenter ? "center" : "left") << "\"\n";
+      out << "anchor = \"" << (c.bottom ? "bottom" : "top") << "\"\n";
       out << "x = " << c.nx << "\ny = " << c.ny << "\nr = " << c.nr << "\n";
+      if (c.kind == ControlKind::kFloatStick) out << "zone = " << c.zone << "\n";
       if (c.kind == ControlKind::kButton) {
         out << "press = \"" << ComboText(c.buttons, c.triggers, 0) << "\"\n";
       } else if (c.kind == ControlKind::kSequence) {

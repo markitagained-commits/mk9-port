@@ -8,15 +8,18 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include <rex/input/input_driver.h>
 #include <rex/ui/window.h>
 #include <rex/ui/window_listener.h>
 
 namespace rex::input::touch {
 
-/// A synthetic device (merged into player 1 like the keyboard pad) fed by the window's touch events.
-/// It is enumerated only while the pad is visible, so with a controller connected (touch_controls = auto)
-/// the game sees the controller alone.
+/// A synthetic device (merged into player 1 like the keyboard pad). Fingers come from an SDL event watch (the
+/// thread that delivers them, Android: the Java UI thread) when one could be installed, else from the window's touch
+/// events. It is enumerated only while the pad is visible, so with a controller connected (touch_controls = auto)
+/// the game sees the controller alone. Menus get key events (XamInputGetKeystroke) from its buttons, as from a pad.
 class TouchInputDriver final : public InputDriver,
                                public rex::ui::WindowInputListener,
                                public rex::ui::WindowListener {
@@ -42,7 +45,14 @@ class TouchInputDriver final : public InputDriver,
  private:
   void Detach();
   void UpdatePhysicalPads();
-  rex::ui::Window* attached_window_ = nullptr;
+  void UpdateLayout();
+    rex::ui::Window* attached_window_ = nullptr;
+  bool watch_installed_ = false;
+  // Key events for menus: the buttons (and triggers as bits 16/17) last reported, and the key repeat.
+  uint32_t key_reported_ = 0;
+  int key_repeat_bit_ = -1;
+  uint32_t key_repeat_time_ = 0;
+  bool key_repeating_ = false;
 };
 
 }  // namespace rex::input::touch

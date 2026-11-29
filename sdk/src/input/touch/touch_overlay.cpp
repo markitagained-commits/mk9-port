@@ -4,6 +4,12 @@
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
+ *
+ * Cost per frame: a fixed DrawList copy under the pad's mutex (no allocation) and ~12 circles + labels into ImGui's
+ * foreground draw list (vertex data only; the font atlas is built once, no texture upload per frame). The pad lays
+ * out in window physical pixels; ImGui draws in logical pixels (physical * medium DPI / DPI), so everything is
+ * scaled by DisplaySize / layout width here. The overlay covers the whole window, independent of the game's
+ * viewport (controls may sit in the pillarbox bars).
  */
 
 #include <rex/input/touch/touch_overlay.h>
@@ -26,42 +32,85 @@ namespace {
 ImU32 Rgba(float r, float g, float b, float a) {
   return ImGui::GetColorU32(ImVec4(r, g, b, std::clamp(a, 0.0f, 1.0f)));
 }
+ImU32 Accent(uint32_t rgb, float a) {
+  if (!rgb) return Rgba(1, 1, 1, a);
+  return Rgba(float((rgb >> 16) & 0xFF) / 255.0f, float((rgb >> 8) & 0xFF) / 255.0f, float(rgb & 0xFF) / 255.0f, a);
+}
+void Label(ImDrawList* dl, float size, ImVec2 centre, ImU32 color, ImU32 shadow, const char* text, float max_w) {
+  ImFont* font = ImGui::GetFont();
+  ImVec2 ts = font->CalcTextSizeA(size, 1e9f, 0.0f, text);
+  if (ts.x > max_w && ts.x > 0) {
+    size = std::max(8.0f, size * max_w / ts.x);
+    ts = font->CalcTextSizeA(size, 1e9f, 0.0f, text);
+  }
+  const ImVec2 p(centre.x - ts.x * 0.5f, centre.y - ts.y * 0.5f);
+  dl->AddText(font, size, ImVec2(p.x + 1, p.y + 1), shadow, text);
+  dl->AddText(font, size, p, color, text);
+}
 }  // namespace
 
 void TouchOverlayDialog::OnDraw(ImGuiIO& io) {
   auto& pad = TouchControls::Get();
-  pad.Layout(io.DisplaySize.x, io.DisplaySize.y);
-  const auto items = pad.DrawItems();
-  if (items.empty()) {
+  if (!pad.HasLayout()) {
+    // No window event reached the driver yet: lay out over the whole ImGui display (no insets known).
+    pad.Layout(io.DisplaySize.x, io.DisplaySize.y);
+  }
+  static DrawList list;  // drawn on the UI thread only; reused, no per-frame allocation
+  pad.DrawItems(list);
+  if (!list.count) {
     return;
   }
+  const float layout_w = pad.LayoutWidth();
+  const float k = layout_w > 0 ? io.DisplaySize.x / layout_w : 1.0f;  // physical pixels -> ImGui units
   // The foreground list needs no window, so the pad never takes focus or input from the game or the menus.
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   const float a = pad.Opacity();
-  const ImU32 fill = Rgba(0.1f, 0.1f, 0.1f, a * 0.6f);
-  const ImU32 fill_on = Rgba(0.9f, 0.9f, 0.9f, std::min(1.0f, a * 1.4f));
-  const ImU32 ring = Rgba(1.0f, 1.0f, 1.0f, a);
-  const ImU32 text = Rgba(1.0f, 1.0f, 1.0f, std::min(1.0f, a * 1.8f));
-  for (const DrawItem& d : items) {
-    const ImVec2 c(d.x, d.y);
+  const ImU32 fill = Rgba(0.08f, 0.08f, 0.08f, a * 0.55f);
+  const ImU32 fill_on = Rgba(1.0f, 1.0f, 1.0f, std::min(1.0f, a * 1.1f));
+  const ImU32 ring = Rgba(1.0f, 1.0f, 1.0f, std::min(1.0f, a * 1.2f));
+  const ImU32 ring_on = Rgba(1.0f, 1.0f, 1.0f, std::min(1.0f, a * 2.0f));
+  const ImU32 shadow = Rgba(0, 0, 0, std::min(1.0f, a * 1.5f));
+  const float line = std::max(1.5f, 2.5f * k);
+  for (size_t i = 0; i < list.count; ++i) {
+    const DrawItem& d = list.items[i];
+    const ImVec2 c(d.x * k, d.y * k);
+    const float r = d.radius * k;
     switch (d.kind) {
+      case ControlKind::kFloatStick: {
+        const float fade = d.idle ? 0.45f : 1.0f;
+        dl->AddCircleFilled(c, r, Rgba(0.08f, 0.08f, 0.08f, a * 0.45f * fade), 40);
+        dl->AddCircle(c, r, Rgba(1, 1, 1, std::min(1.0f, a * 1.2f) * fade), 40, line);
+        dl->AddCircle(c, r * 0.15f, Rgba(1, 1, 1, a * 0.6f * fade), 16, 1.0f);  // dead zone
+        if (!d.idle && d.dpad_bits) {
+          // The held 8-way direction: a short bright arc tick on the rim.
+          const float dx = (d.dpad_bits & X_INPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f
+                           : (d.dpad_bits & X_INPUT_GAMEPAD_DPAD_LEFT) ? -1.0f : 0.0f;
+          const float dy = (d.dpad_bits & X_INPUT_GAMEPAD_DPAD_DOWN) ? 1.0f
+                           : (d.dpad_bits & X_INPUT_GAMEPAD_DPAD_UP) ? -1.0f : 0.0f;
+          const float n = (dx && dy) ? 0.7071f : 1.0f;
+          dl->AddCircleFilled(ImVec2(c.x + dx * n * r, c.y + dy * n * r), r * 0.12f, ring_on, 16);
+        }
+        dl->AddCircleFilled(ImVec2(d.knob_x * k, d.knob_y * k), r * 0.42f,
+                            d.idle ? Rgba(1, 1, 1, a * 0.35f) : fill_on, 32);
+        break;
+      }
       case ControlKind::kStick:
-        dl->AddCircleFilled(c, d.radius, fill, 48);
-        dl->AddCircle(c, d.radius, ring, 48, 2.0f);
-        dl->AddCircleFilled(ImVec2(d.knob_x, d.knob_y), d.radius * 0.45f, d.pressed ? fill_on : ring, 32);
+        dl->AddCircleFilled(c, r, fill, 40);
+        dl->AddCircle(c, r, ring, 40, line);
+        dl->AddCircleFilled(ImVec2(d.knob_x * k, d.knob_y * k), r * 0.45f, d.pressed ? fill_on : ring, 32);
         break;
       case ControlKind::kDpad: {
-        const float arm = d.radius, w = d.radius * 0.36f;
+        const float arm = r, w = r * 0.36f;
         struct Arm { uint16_t bit; ImVec2 a, b; } arms[] = {
-            {X_INPUT_GAMEPAD_DPAD_UP, ImVec2(d.x - w, d.y - arm), ImVec2(d.x + w, d.y - w)},
-            {X_INPUT_GAMEPAD_DPAD_DOWN, ImVec2(d.x - w, d.y + w), ImVec2(d.x + w, d.y + arm)},
-            {X_INPUT_GAMEPAD_DPAD_LEFT, ImVec2(d.x - arm, d.y - w), ImVec2(d.x - w, d.y + w)},
-            {X_INPUT_GAMEPAD_DPAD_RIGHT, ImVec2(d.x + w, d.y - w), ImVec2(d.x + arm, d.y + w)},
+            {X_INPUT_GAMEPAD_DPAD_UP, ImVec2(c.x - w, c.y - arm), ImVec2(c.x + w, c.y - w)},
+            {X_INPUT_GAMEPAD_DPAD_DOWN, ImVec2(c.x - w, c.y + w), ImVec2(c.x + w, c.y + arm)},
+            {X_INPUT_GAMEPAD_DPAD_LEFT, ImVec2(c.x - arm, c.y - w), ImVec2(c.x - w, c.y + w)},
+            {X_INPUT_GAMEPAD_DPAD_RIGHT, ImVec2(c.x + w, c.y - w), ImVec2(c.x + arm, c.y + w)},
         };
-        dl->AddRectFilled(ImVec2(d.x - w, d.y - w), ImVec2(d.x + w, d.y + w), fill);
-        for (const auto& r : arms) {
-          dl->AddRectFilled(r.a, r.b, (d.dpad_bits & r.bit) ? fill_on : fill, 4.0f);
-          dl->AddRect(r.a, r.b, ring, 4.0f, 0, 1.5f);
+        dl->AddRectFilled(ImVec2(c.x - w, c.y - w), ImVec2(c.x + w, c.y + w), fill);
+        for (const auto& ar : arms) {
+          dl->AddRectFilled(ar.a, ar.b, (d.dpad_bits & ar.bit) ? fill_on : fill, 4.0f);
+          dl->AddRect(ar.a, ar.b, ring, 4.0f, 0, 1.5f);
         }
         break;
       }
@@ -69,24 +118,23 @@ void TouchOverlayDialog::OnDraw(ImGuiIO& io) {
       case ControlKind::kSequence:
       case ControlKind::kFlip: {
         if (d.kind == ControlKind::kSequence) {
-          dl->AddRectFilled(ImVec2(d.x - d.radius * 1.3f, d.y - d.radius), ImVec2(d.x + d.radius * 1.3f, d.y + d.radius),
-                            d.pressed ? fill_on : fill, d.radius * 0.5f);
-          dl->AddRect(ImVec2(d.x - d.radius * 1.3f, d.y - d.radius), ImVec2(d.x + d.radius * 1.3f, d.y + d.radius), ring,
-                      d.radius * 0.5f, 0, 2.0f);
+          const ImVec2 p0(c.x - r * 1.3f, c.y - r), p1(c.x + r * 1.3f, c.y + r);
+          dl->AddRectFilled(p0, p1, d.pressed ? fill_on : fill, r * 0.5f);
+          dl->AddRect(p0, p1, d.pressed ? ring_on : ring, r * 0.5f, 0, line);
         } else {
-          dl->AddCircleFilled(c, d.radius, d.pressed ? fill_on : fill, 32);
-          dl->AddCircle(c, d.radius, ring, 32, 2.0f);
+          dl->AddCircleFilled(c, r, d.pressed ? fill_on : fill, 36);
+          dl->AddCircle(c, r, d.pressed ? ring_on : ring, 36, d.pressed ? line * 1.5f : line);
         }
-        if (!d.label.empty()) {
-          // Long labels (macros, move names) shrink to fit the control.
-          ImFont* font = ImGui::GetFont();
-          float size = std::max(12.0f, d.radius * 0.75f);
-          ImVec2 ts = font->CalcTextSizeA(size, 1e9f, 0.0f, d.label.c_str());
-          if (ts.x > d.radius * 1.8f) {
-            size = std::max(10.0f, size * d.radius * 1.8f / ts.x);
-            ts = font->CalcTextSizeA(size, 1e9f, 0.0f, d.label.c_str());
-          }
-          dl->AddText(font, size, ImVec2(d.x - ts.x * 0.5f, d.y - ts.y * 0.5f), text, d.label.c_str());
+        const float ta = std::min(1.0f, a * 2.0f);
+        const ImU32 text = d.pressed ? Rgba(0.05f, 0.05f, 0.05f, ta) : Accent(d.accent, ta);
+        const ImU32 sub = d.pressed ? Rgba(0.05f, 0.05f, 0.05f, ta) : Rgba(1, 1, 1, ta * 0.85f);
+        const bool has_sub = d.sublabel && d.sublabel[0];
+        if (d.label && d.label[0]) {
+          Label(dl, std::max(10.0f, r * (has_sub ? 0.62f : 0.55f)), ImVec2(c.x, has_sub ? c.y - r * 0.2f : c.y), text,
+                shadow, d.label, r * 1.6f);
+        }
+        if (has_sub) {
+          Label(dl, std::max(8.0f, r * 0.32f), ImVec2(c.x, c.y + r * 0.42f), sub, shadow, d.sublabel, r * 1.5f);
         }
         break;
       }

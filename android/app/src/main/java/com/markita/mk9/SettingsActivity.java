@@ -3,9 +3,11 @@
 // performance overlay: SharedPreferences "settings", read by MK9Activity). Touch-first: one option a row, its choices
 // as large toggle buttons. Saved when a choice is tapped.
 //
-// Not offered because the renderer has no such switch yet (docs/android.md, "Settings"): dynamic resolution, 360p/540p,
-// texture max size, shadows off, bloom / depth of field / motion blur toggles, frames in flight other than 2, async
-// shader compiles on Vulkan, big-core affinity.
+// No 30 fps cap: MK9's logic runs at 60, a 30 cap changed the game's speed (owner, 2026-11-29).
+// Not offered because the renderer has no such switch yet (docs/android.md, "Settings"): dynamic resolution, live
+// resolution switching in game (no in-game menu on Android yet), texture max size, shadows off, bloom / depth of field / motion blur toggles (MK9's render
+// targets for them are not identified yet), frames in flight other than 2, async shader compiles on Vulkan, big-core
+// affinity.
 package com.markita.mk9;
 
 import android.app.Activity;
@@ -71,12 +73,14 @@ public class SettingsActivity extends Activity {
 
         list = col;
         section("Quality");
-        option("Quality preset", "mk9_quality_preset", "auto", c("Auto", q("auto")), c("Low 480p30", q("low")),
-                c("Low 720p30", q("low720")), c("Medium 720p60", q("medium")), c("High 720p60", q("high")));
-        option("Internal resolution", "renut_resolution", null, c("Preset", null), c("480p", q("480p")),
-                c("720p", q("720p")), c("1080p", q("1080p")), c("1440p", q("1440p")));
-        option("Frame rate cap", "mk9_fps_cap", null, c("Preset", null), c("30", "30"), c("45", "45"), c("60", "60"),
-                c("Unlocked", "0"));
+        option("Quality preset", "mk9_quality_preset", "auto", c("Auto", q("auto")), c("Low 360p", q("low")),
+                c("Low 540p", q("low720")), c("Medium 720p", q("medium")), c("High 720p", q("high")));
+        list.addView(text("Every preset runs at 60 fps (MK9's game logic is 60 Hz); lower presets lower the resolution "
+                + "and the GPU memory instead.", 12, Color.rgb(150, 150, 150)));
+        option("Internal resolution", "renut_resolution", null, c("Preset", null), c("360p", q("360p")),
+                c("480p", q("480p")), c("540p", q("540p")), c("680p", q("680p")), c("720p", q("720p")), c("1080p", q("1080p")));
+        list.addView(text("Takes effect the next time the game starts.", 12, Color.rgb(150, 150, 150)));
+        option("Frame rate", "mk9_fps_cap", null, c("60 fps (paced)", null), c("Uncapped (testing)", "0"));
         option("Texture memory budget", "mk9_gpu_memory_budget_mb", null, c("Preset", null), c("192 MB", "192"),
                 c("256 MB", "256"), c("320 MB", "320"), c("384 MB", "384"), c("512 MB", "512"), c("Driver", "0"));
         option("Anisotropic filtering", "renut_anisotropic_filtering", "Game", c("Off", q("Game")), c("2x", q("2x")),
@@ -87,6 +91,10 @@ public class SettingsActivity extends Activity {
         option("Post-processing buffers", "renut_post_process_precision", "Game", c("8-bit (faster)", q("Game")),
                 c("16-bit (cleaner glow)", q("High")));
 
+        section("Screen");
+        option("Picture", "display_mode", "fit", c("Fit (16:9, bars)", q("fit")), c("Zoom (fill, crop)", q("zoom")),
+                c("Stretch", q("stretch")));
+
         section("Smoothness and latency");
         option("Vsync", "renut_vsync", "true", c("On", "true"), c("Off (tearing)", "false"));
         option("Present mode (with vsync)", "renut_present_mode", "mailbox", c("Mailbox (low latency)", q("mailbox")),
@@ -95,13 +103,17 @@ public class SettingsActivity extends Activity {
                 c("2 (less latency)", "true"));
         prefOption("Sustained performance mode", PREF_SUSTAINED, true,
                 "Steady clocks for long sessions instead of bursts that throttle (where the phone supports it).");
-        prefOption("Performance overlay", PREF_OVERLAY, false, "FPS, the app's memory and the phone's temperature.");
+        prefOption("FPS counter", PREF_OVERLAY, false,
+                "FPS, frame time (average, 1% low, frames over 36 ms), the app's memory and the phone's temperature.");
 
         section("On-screen controls");
         option("On-screen pad", "touch_controls", "auto", c("Auto", q("auto")), c("Always", q("on")),
                 c("Off", q("off")));
         slider("Opacity", "touch_controls_opacity", 45, 5, 100, "%");
         slider("Size", "touch_controls_scale", 100, 50, 200, "%");
+
+        section("Diagnostics");
+        option("Log detail", "log_level", "warn", c("Normal", q("warn")), c("Detailed (info)", q("info")));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.rgb(16, 12, 12));

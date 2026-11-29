@@ -22,9 +22,9 @@
 #include "renut_engine/gpu/backend/video.h"
 
 REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
-                      "Internal render resolution, by its height: 480p, 720p (the game's own), "
-                      "1080p, 1440p or 4K (2160 lines). Applies from the next frame.")
-    .allowed({"480p", "720p", "1080p", "1440p", "4K"});
+                      "Internal render resolution, by its height: 360p, 480p, 540p, 680p (1209x680), 720p (the "
+                      "game's own), 1080p or 1440p. Applies from the next frame.")
+    .allowed({"360p", "480p", "540p", "680p", "720p", "1080p", "1440p"});
 // sa2-nx (2026-10-20, the user's request: MSAA for the final build, 2x): SA2 makes every render target single-sample,
 // so Renut's multisampling (N&B's targets are multisampled: banjo-nx's resolves, depth resolves and readbacks of them)
 // never ran. The game's single-sample targets get this many samples on the host, as the native renderer's sa2_msaa did;
@@ -270,10 +270,12 @@ void LatchResolutionScaleLocked() {
   LatchGraphicsOptionsLocked();
   const std::string resolution = REXCVAR_GET(renut_resolution);
   // Codes of RenderScale.
-  RenderScale scale{resolution == "480p"    ? 1u
+  RenderScale scale{resolution == "360p"    ? 5u
+                    : resolution == "540p"  ? 6u
+                    : resolution == "680p"  ? 4u
+                    : resolution == "480p"  ? 1u
                     : resolution == "1080p" ? 2u
                     : resolution == "1440p" ? 3u
-                    : resolution == "4K"    ? 4u
                                             : 0u};
   // banjo-nx (2026-10-18): the deko3d renderer draws at the console's resolution only; its shaders are made for it
   // (tools/deko3d_glsl_opt.py, pass scale1: no per-texture scale divisor, resolution_scale 1).

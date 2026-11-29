@@ -20,8 +20,12 @@ namespace renut::gpu {
 // (renutTextureScale in shader_common.h).
 struct RenderScale {
   static constexpr uint32_t kCount = 8;
-  static constexpr uint32_t kNumerators[kCount] = {1, 2, 3, 2, 3, 4, 6, 4};
-  static constexpr uint32_t kDenominators[kCount] = {1, 3, 2, 1, 1, 1, 1, 3};
+  // android-port (2026-11-29): codes 4, 5 and 6 were 3x, 4x and 6x (4K, and full ambient occlusion / 4x shadow
+  // maps at 1440p/4K, none of which Android offers); they are 17/18 (680p: 1209x680), 1/2 (360p) and 3/4 (540p)
+  // now. A scale that is not in the table falls back to its base (Times / FromRatio). shader_common.h
+  // renutTextureScale must match: a change here needs the shader cache rebuilt.
+  static constexpr uint32_t kNumerators[kCount] = {1, 2, 3, 2, 17, 1, 3, 4};
+  static constexpr uint32_t kDenominators[kCount] = {1, 3, 2, 1, 18, 2, 4, 3};
 
   uint32_t code = 0;
 

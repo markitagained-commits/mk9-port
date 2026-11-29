@@ -27,4 +27,19 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_markita_mk9_MK9Activity_nativeGameF
   return jfloat(fps);
 }
 
+extern std::atomic<float> g_mk9_stat_avg_ms;
+extern std::atomic<float> g_mk9_stat_low1_fps;
+extern std::atomic<int32_t> g_mk9_stat_over36;
+
+// The performance overlay's frame-time line: {average frame ms, 1 % low fps, frames over 36 ms} of the last second
+// (mk9_frame_counter.cpp).
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_markita_mk9_MK9Activity_nativeFrameStats(JNIEnv* env, jclass) {
+  const jfloat values[3] = {g_mk9_stat_avg_ms.load(std::memory_order_relaxed),
+                            g_mk9_stat_low1_fps.load(std::memory_order_relaxed),
+                            jfloat(g_mk9_stat_over36.load(std::memory_order_relaxed))};
+  jfloatArray out = env->NewFloatArray(3);
+  if (out) env->SetFloatArrayRegion(out, 0, 3, values);
+  return out;
+}
+
 #endif  // REX_PLATFORM_ANDROID

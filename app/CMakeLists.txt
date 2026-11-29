@@ -200,6 +200,11 @@ foreach(_dep xxhash renderdoc)
     endif()
 endforeach()
 
+# android-port (2026-11-29): sa2_native_draws.cpp includes renut_engine/gpu/render/format.h (BC fallback), which
+# includes <plume_render_interface.h> (self-contained, no Vulkan headers): plume's directory for that one source.
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/me/native/sa2_native_draws.cpp" APPEND PROPERTY
+             INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/plume")
+
 # Settings template next to the executable, only when there is none yet (the copy there is the user's to edit).
 if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID)  # the Switch and Android write their mk9.toml themselves (DefaultConfigFile)
     add_custom_command(TARGET mk9 POST_BUILD
@@ -324,4 +329,18 @@ endif()
 option(MK9_RENUT_RENDERER "Link Renut's Direct3D-level renderer (sa2_renderer = renut)" ON)
 if(MK9_RENUT_RENDERER)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/mk9_renut_gpu.cmake")
+endif()
+
+# android-port (2026-11-29, owner's "fast optimisation route"): the engine, renderer and runtime at -O3 tuned for
+# Cortex-A78-class cores (-march stays armv8-a: runs on every arm64 phone). The generated game code (mk9_recomp) keeps
+# its own flags, so its ~250 objects are not rebuilt. Target options come after CMAKE_CXX_FLAGS_RELEASE's -O2.
+if(ANDROID)
+    option(MK9_ANDROID_ENGINE_O3 "Engine / renderer / runtime at -O3 -mtune=cortex-a78 (Android)" ON)
+    if(MK9_ANDROID_ENGINE_O3)
+        foreach(target mk9 mk9_renut_gpu plume rexcore rexruntime rexui rexgpu-xenos rexfilesystem rexinput rexaudio)
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE -O3 -mtune=cortex-a78)
+            endif()
+        endforeach()
+    endif()
 endif()
