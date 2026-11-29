@@ -104,9 +104,8 @@ bool StartRenderer(rex::ui::WindowedAppContext &app_context,
       }))
     RGPU_WARN("Overlay input unavailable: no game window");
 #else
-  // banjo-nx: not on the Switch. Its Dear ImGui there is the SDK's one copy (gpu.cmake), whose current context the
+  // banjo-nx / android-port: not on the Switch or Android. Its Dear ImGui there is the SDK's one copy (gpu.cmake), whose current context the
   // SDK switches from any thread: the reason Renut builds its own copy elsewhere.
-  // android-port: the same on Android (static SDK, one ImGui copy; gpu.cmake).
 #endif
 
   // The SDK's own menus: recorded on the UI thread by the pump, drawn here

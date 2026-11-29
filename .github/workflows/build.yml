@@ -1,0 +1,411 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  codegen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Already built?
+        id: done
+        uses: actions/cache/restore@v6
+        with:
+          path: app/generated
+          key: gen-v1-${{ hashFiles('sdk/src/**', 'sdk/include/**', 'sdk/CMakeLists.txt', 'sdk/cmake/**', 'app/*.toml', 'tools/*.py', 'tools/codegen.sh') }}
+          lookup-only: true
+      - name: Tools
+        if: steps.done.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache glslang-tools clang-18 libtbb-dev zstd pkgconf libx11-xcb-dev libwayland-dev > /dev/null
+          pip install -q xxhash
+          sudo apt-get install -y -qq clang-19 > /dev/null 2>&1 || { wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 19 > /dev/null; }
+          clang++-19 --version | head -1
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+      - name: DXC
+        if: steps.done.outputs.cache-hit != 'true'
+        run: bash ci/dxc.sh
+
+      - name: Third-party sources (cached)
+        if: steps.done.outputs.cache-hit != 'true'
+        id: tp
+        uses: actions/cache/restore@v6
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
+      - name: Fetch third-party sources
+        if: steps.done.outputs.cache-hit != 'true' && steps.tp.outputs.cache-hit != 'true'
+        run: |
+          ok=0
+          for i in 1 2 3 4; do python3 tools/fetch_thirdparty.py && { ok=1; break; }; echo "retry $i"; sleep $((i * 20)); done
+          [ "$ok" = 1 ]
+      - name: Save third-party sources
+        if: steps.done.outputs.cache-hit != 'true' && steps.tp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
+      - run: git checkout -- sdk/thirdparty
+        if: steps.done.outputs.cache-hit != 'true'
+      - name: ccache (host)
+        if: steps.done.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-host-${{ github.sha }}
+          restore-keys: ccache-host-
+      - name: Input
+        if: steps.done.outputs.cache-hit != 'true'
+        run: |
+          gh release download inputs -R "$GITHUB_REPOSITORY" -p input.bin -D "$RUNNER_TEMP/in"
+          echo "e51751328751287b2a6113c815b99f470d1ea0c88f5d9d9f9b1942a28b3e7f6d  $RUNNER_TEMP/in/input.bin" | sha256sum -c --quiet
+          mkdir -p assets/game_root
+          mv "$RUNNER_TEMP/in/input.bin" assets/game_root/default.xex
+      - name: Host generator
+        if: steps.done.outputs.cache-hit != 'true'
+        run: |
+          source ci/env.sh
+          cmake -S sdk -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 \
+            -DREXGLUE_ENABLE_TRACY=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > out-host-cfg.txt 2>&1 || { tail -40 out-host-cfg.txt; exit 1; }
+          cmake --build out/host --target rexglue -j 3
+          ccache -s | head -8
+      - name: Codegen
+        if: steps.done.outputs.cache-hit != 'true'
+        run: |
+          bash tools/codegen.sh
+          rm -f assets/game_root/default.xex out/default_image.bin
+          du -sh app/generated; ls app/generated/default | wc -l
+      - name: Save generated code
+        if: steps.done.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: app/generated
+          key: gen-v1-${{ hashFiles('sdk/src/**', 'sdk/include/**', 'sdk/CMakeLists.txt', 'sdk/cmake/**', 'app/*.toml', 'tools/*.py', 'tools/codegen.sh') }}
+
+  shaders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache glslang-tools clang-18 libtbb-dev zstd pkgconf libx11-xcb-dev libwayland-dev > /dev/null
+          pip install -q xxhash
+          sudo apt-get install -y -qq clang-19 > /dev/null 2>&1 || { wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 19 > /dev/null; }
+          clang++-19 --version | head -1
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+      - name: DXC
+        run: bash ci/dxc.sh
+      - name: Already built?
+        id: done
+        uses: actions/cache/restore@v6
+        with:
+          path: out/pc/renut_gpu/shader_cache.cpp
+          key: shc-v1-${{ hashFiles('app/thirdparty/reblue-XenosRecomp/**', 'tools/renut_early_alpha.py', 'tools/early_alpha.py', 'tools/mk9_shaders_import.py', 'ci/shader_cache.sh', 'ci/dxc.sh') }}
+          lookup-only: true
+
+      - name: Translator
+        if: steps.done.outputs.cache-hit != 'true'
+        run: |
+          cmake -S app/thirdparty/reblue-XenosRecomp -B out/xenos_recomp -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DXENOS_RECOMP_RENUT=ON -DXENOS_RECOMP_DXIL=OFF > xr-cfg.txt 2>&1 || { tail -40 xr-cfg.txt; exit 1; }
+          grep -i tbb out/xenos_recomp/CMakeCache.txt | head -3 || true
+          cmake --build out/xenos_recomp --target XenosRecomp -j 3
+      - name: Shader cache
+        if: steps.done.outputs.cache-hit != 'true'
+        run: bash ci/shader_cache.sh
+      - name: Save shader cache
+        if: steps.done.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: out/pc/renut_gpu/shader_cache.cpp
+          key: shc-v1-${{ hashFiles('app/thirdparty/reblue-XenosRecomp/**', 'tools/renut_early_alpha.py', 'tools/early_alpha.py', 'tools/mk9_shaders_import.py', 'ci/shader_cache.sh', 'ci/dxc.sh') }}
+
+  shard:
+    needs: codegen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache glslang-tools clang-18 libtbb-dev zstd pkgconf libx11-xcb-dev libwayland-dev > /dev/null
+          pip install -q xxhash
+          sudo apt-get install -y -qq clang-19 > /dev/null 2>&1 || { wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 19 > /dev/null; }
+          clang++-19 --version | head -1
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+      - name: DXC
+        run: bash ci/dxc.sh
+
+      - name: Third-party sources
+        uses: actions/cache/restore@v6
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
+          fail-on-cache-miss: true
+      - run: git checkout -- sdk/thirdparty
+
+      - name: Generated code
+        uses: actions/cache/restore@v6
+        with:
+          path: app/generated
+          key: gen-v1-${{ hashFiles('sdk/src/**', 'sdk/include/**', 'sdk/CMakeLists.txt', 'sdk/cmake/**', 'app/*.toml', 'tools/*.py', 'tools/codegen.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Configure
+        run: |
+          source ci/env.sh
+          mkdir -p "$(dirname "$SHADER_CACHE_CPP")"; echo "// placeholder (not compiled in this job)" > "$SHADER_CACHE_CPP"
+          bash ci/configure.sh
+      - name: Compile game code shard ${{ matrix.shard }}
+        env:
+          CCACHE_DISABLE: '1'
+        run: |
+          source ci/env.sh
+          python3 ci/link_inputs.py shard ${{ matrix.shard }} 10 > objs.txt
+          ninja -C "$B" -j 2 -k 0 CMakeFiles/mk9_recomp.dir/cmake_pch.hxx.pch $(cat objs.txt) > compile.log 2>&1 || { grep -n -m 60 "error" compile.log; tail -30 compile.log; exit 1; }
+          tail -2 compile.log
+          (cd "$B" && tar -cf - $(cat "$GITHUB_WORKSPACE/objs.txt")) | zstd -T0 -3 -q -o "$RUNNER_TEMP/obj.tar.zst"
+          mkdir -p objcache; mv "$RUNNER_TEMP/obj.tar.zst" objcache/obj-${{ matrix.shard }}.tar.zst; ls -la objcache
+      - name: Save objects
+        uses: actions/cache/save@v6
+        with:
+          path: objcache/obj-${{ matrix.shard }}.tar.zst
+          key: obj-${{ github.run_id }}-${{ matrix.shard }}-a${{ github.run_attempt }}
+
+  rest:
+    needs: [codegen, shaders]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache glslang-tools clang-18 libtbb-dev zstd pkgconf libx11-xcb-dev libwayland-dev > /dev/null
+          pip install -q xxhash
+          sudo apt-get install -y -qq clang-19 > /dev/null 2>&1 || { wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 19 > /dev/null; }
+          clang++-19 --version | head -1
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+      - name: DXC
+        run: bash ci/dxc.sh
+
+      - name: Third-party sources
+        uses: actions/cache/restore@v6
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
+          fail-on-cache-miss: true
+      - run: git checkout -- sdk/thirdparty
+
+      - name: Generated code
+        uses: actions/cache/restore@v6
+        with:
+          path: app/generated
+          key: gen-v1-${{ hashFiles('sdk/src/**', 'sdk/include/**', 'sdk/CMakeLists.txt', 'sdk/cmake/**', 'app/*.toml', 'tools/*.py', 'tools/codegen.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Shader cache
+        uses: actions/cache/restore@v6
+        with:
+          path: out/pc/renut_gpu/shader_cache.cpp
+          key: shc-v1-${{ hashFiles('app/thirdparty/reblue-XenosRecomp/**', 'tools/renut_early_alpha.py', 'tools/early_alpha.py', 'tools/mk9_shaders_import.py', 'ci/shader_cache.sh', 'ci/dxc.sh') }}
+          fail-on-cache-miss: true
+      - name: ccache (runtime)
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-${{ github.sha }}
+          restore-keys: ccache-android-
+      - name: Configure
+        run: bash ci/configure.sh
+      - name: Compile runtime, app and shader cache
+        run: |
+          source ci/env.sh
+          python3 ci/link_inputs.py rest > rest.txt
+          ninja -C "$B" -j 3 -k 0 $(sort -u rest.txt) > compile.log 2>&1 || { grep -n -m 60 "error" compile.log; tail -30 compile.log; exit 1; }
+          tail -2 compile.log; ccache -s | head -8
+          # The link command, run by the link job once the game code objects are in.
+          ninja -C "$B" -t commands libmain.so | tail -n 1 > ci-link-cmd.txt
+          head -c 400 ci-link-cmd.txt; echo
+          python3 - <<'PY' > restfiles.txt
+          import os
+          ws = os.environ["GITHUB_WORKSPACE"]; b = os.environ["B"]
+          seen = set()
+          for p in open("rest.txt").read().split():
+              a = p if os.path.isabs(p) else os.path.join(b, p)
+              r = os.path.relpath(a, ws)
+              if r not in seen and os.path.exists(a):
+                  seen.add(r); print(r)
+          print(os.path.relpath(os.path.join(ws, "ci-link-cmd.txt"), ws))
+          PY
+          wc -l restfiles.txt
+          mkdir -p objcache
+          tar -cf - -T restfiles.txt | zstd -T0 -3 -q -o objcache/rest.tar.zst; ls -la objcache
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save runtime objects
+        uses: actions/cache/save@v6
+        with:
+          path: objcache/rest.tar.zst
+          key: rest-${{ github.run_id }}-x-a${{ github.run_attempt }}
+
+  link:
+    needs: [shard, rest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache glslang-tools clang-18 libtbb-dev zstd pkgconf libx11-xcb-dev libwayland-dev > /dev/null
+          pip install -q xxhash
+          sudo apt-get install -y -qq clang-19 > /dev/null 2>&1 || { wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 19 > /dev/null; }
+          clang++-19 --version | head -1
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+      - name: DXC
+        run: bash ci/dxc.sh
+
+      - name: Third-party sources
+        uses: actions/cache/restore@v6
+        with:
+          path: sdk/thirdparty
+          key: thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py') }}
+          fail-on-cache-miss: true
+      - run: git checkout -- sdk/thirdparty
+
+      - name: Runtime objects
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/rest.tar.zst
+          key: rest-${{ github.run_id }}-x-a${{ github.run_attempt }}
+          restore-keys: rest-${{ github.run_id }}-x-
+          fail-on-cache-miss: true
+      - name: Game code objects 0
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-0.tar.zst
+          key: obj-${{ github.run_id }}-0-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-0-
+          fail-on-cache-miss: true
+      - name: Game code objects 1
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-1.tar.zst
+          key: obj-${{ github.run_id }}-1-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-1-
+          fail-on-cache-miss: true
+      - name: Game code objects 2
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-2.tar.zst
+          key: obj-${{ github.run_id }}-2-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-2-
+          fail-on-cache-miss: true
+      - name: Game code objects 3
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-3.tar.zst
+          key: obj-${{ github.run_id }}-3-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-3-
+          fail-on-cache-miss: true
+      - name: Game code objects 4
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-4.tar.zst
+          key: obj-${{ github.run_id }}-4-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-4-
+          fail-on-cache-miss: true
+      - name: Game code objects 5
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-5.tar.zst
+          key: obj-${{ github.run_id }}-5-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-5-
+          fail-on-cache-miss: true
+      - name: Game code objects 6
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-6.tar.zst
+          key: obj-${{ github.run_id }}-6-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-6-
+          fail-on-cache-miss: true
+      - name: Game code objects 7
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-7.tar.zst
+          key: obj-${{ github.run_id }}-7-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-7-
+          fail-on-cache-miss: true
+      - name: Game code objects 8
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-8.tar.zst
+          key: obj-${{ github.run_id }}-8-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-8-
+          fail-on-cache-miss: true
+      - name: Game code objects 9
+        uses: actions/cache/restore@v6
+        with:
+          path: objcache/obj-9.tar.zst
+          key: obj-${{ github.run_id }}-9-a${{ github.run_attempt }}
+          restore-keys: obj-${{ github.run_id }}-9-
+          fail-on-cache-miss: true
+      - name: Link
+        run: |
+          source ci/env.sh
+          zstd -dc objcache/rest.tar.zst | tar -xf - -C "$GITHUB_WORKSPACE"
+          mkdir -p "$B"
+          for f in objcache/obj-*.tar.zst; do zstd -dc "$f" | tar -xf - -C "$B"; done
+          rm -rf objcache
+          cd "$B"; bash -c "$(cat "$GITHUB_WORKSPACE/ci-link-cmd.txt")"
+          ls -la libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d libmain.so | grep -E "NEEDED|SONAME"
+          # SDLActivity needs these exported or the app dies at launch (UnsatisfiedLinkError nativeGetVersion).
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --dyn-syms -W libmain.so | grep -E " (JNI_OnLoad|SDL_main)$" | tee exports.txt
+          [ "$(wc -l < exports.txt)" -ge 2 ] || { echo "libmain.so is missing JNI_OnLoad/SDL_main exports"; exit 1; }
+      - name: Package
+        run: bash ci/package_apk.sh
+      - name: Publish
+        run: |
+          gh release view build -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
+            gh release create build -R "$GITHUB_REPOSITORY" --title build --notes "Private build." --prerelease --target "$GITHUB_SHA"
+          gh release upload build out/app-arm64.apk -R "$GITHUB_REPOSITORY" --clobber
+          sha256sum out/app-arm64.apk
+
+  cleanup:
+    needs: [link]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Drop this run's caches
+        run: |
+          for k in $(gh cache list -R "$GITHUB_REPOSITORY" -L 100 --json key -q '.[].key' | grep -E -- "-${{ github.run_id }}-" || true); do
+            gh cache delete "$k" -R "$GITHUB_REPOSITORY" || true
+          done

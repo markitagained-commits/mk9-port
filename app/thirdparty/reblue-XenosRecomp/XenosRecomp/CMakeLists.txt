@@ -25,13 +25,16 @@ add_executable(XenosRecomp
 
 if (XENOS_RECOMP_DXC_PIPE)
     target_compile_definitions(XenosRecomp PRIVATE XENOS_RECOMP_DXC_PIPE)
-    # libstdc++ runs std::execution::par_unseq serially without TBB: with it, one DXC server per worker thread.
+else()
+    target_link_libraries(XenosRecomp PRIVATE Microsoft::DirectXShaderCompiler)
+endif()
+
+# libstdc++ runs std::execution::par_unseq serially without TBB: with it, one shader per worker thread.
+if (NOT WIN32)
     find_package(TBB QUIET)
     if (TBB_FOUND)
         target_link_libraries(XenosRecomp PRIVATE TBB::tbb)
     endif()
-else()
-    target_link_libraries(XenosRecomp PRIVATE Microsoft::DirectXShaderCompiler)
 endif()
 
 target_link_libraries(XenosRecomp PRIVATE

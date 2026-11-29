@@ -324,7 +324,8 @@ function(renut_gpu_setup TARGET)
         "${RENUT_IMGUI_DIR}/imgui_widgets.cpp")
     # banjo-nx: not on the Switch, where everything links statically: a second copy there is a second definition of
     # every ImGui symbol. The console uses the SDK's copy, and Renut's overlay is not started there (app_integration).
-    # android-port: not on Android either: the SDK links statically into libmain.so there too.
+    # android-port: not on Android either. rexruntime is linked whole and statically into libmain.so there, so its
+    # ImGui is already defined; the overlay is not started on Android (app_integration), as on the Switch.
     if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID)
         target_sources(${TARGET} PRIVATE ${renut_imgui_sources})
         set_source_files_properties(${renut_imgui_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)

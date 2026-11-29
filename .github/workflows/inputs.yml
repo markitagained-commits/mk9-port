@@ -1,0 +1,26 @@
+name: inputs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: inputs
+      - name: Release assets
+        run: |
+          sha256sum input.bin shaders.bin
+          gh release upload inputs input.bin shaders.bin -R "$GITHUB_REPOSITORY" --clobber
+          gh release view inputs -R "$GITHUB_REPOSITORY" --json assets -q '.assets[] | .name + " " + (.size|tostring)'
+      - name: Drop the staging branch
+        run: git push origin --delete refs/heads/inputs

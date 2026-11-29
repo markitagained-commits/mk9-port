@@ -1,0 +1,14 @@
+/* libmain.so exports (android-port). Everything else stays local.
+   JNI_OnLoad: SDL3 registers SDLActivity's native methods from it (RegisterNatives). If it is hidden,
+   Android never calls it and the app dies in SDLActivity.onCreate with
+   "UnsatisfiedLinkError: No implementation found for ... SDLActivity.nativeGetVersion()".
+   SDL_main: looked up by name (dlsym) when SDLActivity starts the game thread.
+   Java_*: JNI methods resolved by name (e.g. MK9Activity.nativeGameFps). */
+{
+  global:
+    JNI_OnLoad;
+    SDL_main;
+    Java_*;
+  local:
+    *;
+};

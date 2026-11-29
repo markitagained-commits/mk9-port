@@ -40,12 +40,25 @@ function(rexglue_android_configure_target target_name)
     string(JOIN "," _whole_csv ${_whole})
     target_link_options(${target_name} PRIVATE
         "LINKER:--whole-archive,${_whole_csv},--no-whole-archive"
-        # SDL_main and the JNI entry points SDLActivity calls must stay exported; the rest can go.
-        "LINKER:--exclude-libs,ALL"
+        # Export only JNI_OnLoad, SDL_main and Java_* (rexglue_android_exports.map); everything else is local.
+        # Do NOT use --exclude-libs,ALL here: SDL3 is a static archive, so it also hid SDL's JNI_OnLoad, SDL never
+        # registered SDLActivity's natives, and the app crashed at launch (UnsatisfiedLinkError nativeGetVersion).
+        "LINKER:--version-script=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_android_exports.map"
         "LINKER:--gc-sections"
         # 16 KB pages (Android 15+ devices may use them; Play requires it for new apps from 2025-11).
         "LINKER:-z,max-page-size=16384")
-    set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS ${_whole})
+    set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS
+        ${_whole} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_android_exports.map")
+
+    # Fail the build (instead of the phone) if the exports above go missing again.
+    find_program(REXGLUE_ANDROID_READELF NAMES llvm-readelf
+                 HINTS "${ANDROID_TOOLCHAIN_ROOT}/bin" "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin")
+    if(REXGLUE_ANDROID_READELF)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -DREADELF=${REXGLUE_ANDROID_READELF} -DLIB=$<TARGET_FILE:${target_name}>
+                    -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_android_check_exports.cmake"
+            VERBATIM)
+    endif()
     target_link_libraries(${target_name} PRIVATE ${_libs} SDL3::SDL3 android log)
 
     if(TARGET imgui)

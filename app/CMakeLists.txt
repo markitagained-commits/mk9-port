@@ -183,13 +183,13 @@ target_include_directories(mk9 PRIVATE
 
 # CPU-only SDK sources the native renderer reuses (draw-extent estimation, shader microcode interpretation): the
 # GPU plugin's private symbols cannot satisfy application-side use.
-# android-port: not on Android, where librexgpu-xenos.a links statically into libmain.so and already defines them
-# (a second copy is a duplicate-symbol link error).
+# Not on Android: there rexgpu-xenos is linked whole and statically into libmain.so (rexglue_android.cmake), so it
+# already defines these and a second copy is a duplicate-symbol link error.
 if(NOT ANDROID)
-    target_sources(mk9 PRIVATE
-        "${REXSDK_DIR}/src/graphics/register_file.cpp"
-        "${REXSDK_DIR}/src/graphics/format/ucode.cpp"
-        "${REXSDK_DIR}/src/graphics/pipeline/shader/interpreter.cpp")
+  target_sources(mk9 PRIVATE
+      "${REXSDK_DIR}/src/graphics/register_file.cpp"
+      "${REXSDK_DIR}/src/graphics/format/ucode.cpp"
+      "${REXSDK_DIR}/src/graphics/pipeline/shader/interpreter.cpp")
 endif()
 
 # The renderer includes xxhash.h and renderdoc_app.h directly; when the SDK is built from source they are private to
@@ -231,9 +231,6 @@ if(REXGLUE_PLATFORM_SWITCH)
     # spends many minutes on it for nothing measurable (sa2-nx, from sasrt-nx).
     set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" APPEND PROPERTY
                  COMPILE_OPTIONS -O0)
-    # The target's PCH is built optimised; clang rejects it in an -O0 TU (__OPTIMIZE__ mismatch).
-    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" PROPERTIES
-                                SKIP_PRECOMPILE_HEADERS ON)
 
     # Link-time optimisation of the game code and the app (sa2-nx: nfsmw-nx / UnleashedRecomp-NX's set). The link
     # repeats -ffp-contract=off and -fno-strict-aliasing; xxHash without its aliasing-unsafe default under LTO.
@@ -299,12 +296,10 @@ if(ANDROID)
     target_include_directories(mk9 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/builtin_config")
     target_compile_definitions(mk9 PRIVATE MK9_BUILTIN_CONFIG=1 XXH_FORCE_MEMORY_ACCESS=0)
 
-    # mk9_register.cpp: one generated function of ~40,000 SetFunction calls run once (as on the Switch).
+    # mk9_register.cpp: one generated function of ~40,000 SetFunction calls run once (as on the Switch). -O1, not -O0:
+    # clang rejects the mk9_recomp PCH (built optimised) in a TU without __OPTIMIZE__.
     set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" APPEND PROPERTY
-                 COMPILE_OPTIONS -O0)
-    # The target's PCH is built optimised; clang rejects it in an -O0 TU (__OPTIMIZE__ mismatch).
-    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" PROPERTIES
-                                SKIP_PRECOMPILE_HEADERS ON)
+                 COMPILE_OPTIONS -O1)
     # Code size is RAM on a 4 GB phone (the .so is mapped whole): ThinLTO over the game code and the app, and the
     # generated code at -Os unless MK9_ANDROID_GAME_O2 (speed over ~25 % more code; measure on the device).
     option(MK9_ANDROID_LTO "ThinLTO of the game code and the app (Android)" ON)

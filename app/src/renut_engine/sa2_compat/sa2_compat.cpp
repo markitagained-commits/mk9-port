@@ -119,8 +119,7 @@ REXCVAR_DEFINE_BOOL(masseffect_native_set4_differences, true, "MASSEFFECT",
 // tools/ro_constants.py's PC check (off the Switch every folded load is also read and compared): a word of the image's
 // read-only data that is not what the executable holds.
 #include <rex/logging.h>
-// The check counter the generated pch declares (extern "C" volatile) for the same check; nothing defined it, which
-// first showed up as an undefined symbol in the Android link (android-port).
+// Count of checked folded loads; the generated code declares it extern but nothing defined it (link error on Android).
 extern "C" volatile unsigned long long g_rex_ro_checked = 0;
 extern "C" void RexRoMismatch(unsigned address) noexcept {
   REXLOG_ERROR("ro_constants: the read-only word at {:08X} is not the executable's (a folded constant is wrong)",
