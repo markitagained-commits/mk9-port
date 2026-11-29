@@ -4,6 +4,7 @@
 #include "renut_engine/gpu/render/shader_library.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +29,8 @@
 REXCVAR_DEFINE_STRING(renut_shader_capture_dir, "shader_capture", "Nuts&Bolts/Graphics",
                       "Where shaders missing from the shader cache are written; the next build "
                       "recompiles them into the cache");
+
+extern "C" __attribute__((weak)) void mk9_perf_event_c(const char *line);  // android-port (vc12): perf.txt events
 
 namespace renut::gpu {
 
@@ -60,6 +63,28 @@ const uint8_t *Decompress(DecompressedCache &cache, const uint8_t *compressed,
   return cache.bytes.empty() ? nullptr : cache.bytes.data();
 }
 
+// android-port (tester vc12, the black intro movies): the shader containers embedded in the XEX itself (the movie
+// player's YUV->RGB shaders and the other D3DX/XMV built-ins: 87 in MK9's default.xex) are in no game package, so the
+// main cache (made from the packages' shader dump) lacks them and draws that use them were dropped ("not in the shader
+// cache"). A second, small cache made from the XEX's containers (shader_cache_xex.cpp, private like the main one) is
+// looked up when the main one has no entry; the main cache stays byte-identical, so the pipeline cache key and every
+// driver cache entry stay valid. Weak: a build without the file has none.
+DecompressedCache g_xex_spirv;
+const size_t kNoXexCount = 0;
+inline const ShaderCacheEntry *XexBegin() { return &g_xexShaderCacheEntryCount ? g_xexShaderCacheEntries : nullptr; }
+inline size_t XexCount() { return &g_xexShaderCacheEntryCount ? g_xexShaderCacheEntryCount : kNoXexCount; }
+inline bool IsXexEntry(const ShaderCacheEntry &entry) {
+  const ShaderCacheEntry *b = XexBegin();
+  return b && &entry >= b && &entry < b + XexCount();
+}
+const uint8_t *SpirvBlobFor(const ShaderCacheEntry &entry) {
+  if (IsXexEntry(entry))
+    return Decompress(g_xex_spirv, g_xexCompressedSpirvCache, g_xexSpirvCacheCompressedSize,
+                      g_xexSpirvCacheDecompressedSize, "XEX SPIR-V");
+  return Decompress(g_spirv, g_compressedSpirvCache, g_spirvCacheCompressedSize, g_spirvCacheDecompressedSize,
+                    "SPIR-V");
+}
+
 std::mutex g_capture_mutex;
 std::unordered_set<uint64_t> g_captured;  // CaptureMissingShader
 
@@ -85,8 +110,36 @@ const ShaderCacheEntry *FindShaderEntry(uint64_t hash) {
   const ShaderCacheEntry *end = begin + g_shaderCacheEntryCount;
   const ShaderCacheEntry *it = std::lower_bound(
       begin, end, hash, [](const ShaderCacheEntry &e, uint64_t h) { return e.hash < h; });
-  return (it != end && it->hash == hash) ? it : nullptr;
+  if (it != end && it->hash == hash)
+    return it;
+  // android-port (vc12): the XEX's own shaders (see g_xex_spirv).
+  if (const ShaderCacheEntry *xb = XexBegin(); xb && g_xexShaderCacheLayout == kShaderCacheLayout) {
+    const ShaderCacheEntry *xe = xb + XexCount();
+    const ShaderCacheEntry *x = std::lower_bound(
+        xb, xe, hash, [](const ShaderCacheEntry &e, uint64_t h) { return e.hash < h; });
+    if (x != xe && x->hash == hash) {
+      static std::atomic<int> logged{0};
+      if (logged.fetch_add(1, std::memory_order_relaxed) < 16 && &mk9_perf_event_c) {
+        char line[128];
+        std::snprintf(line, sizeof(line), "shader %016llX: from the XEX shader cache (%zu entries)",
+                      (unsigned long long)hash, XexCount());
+        mk9_perf_event_c(line);
+      }
+      return x;
+    }
+  }
+  return nullptr;
 }
+
+const ShaderVertexInput *ShaderVertexInputsOf(const ShaderCacheEntry &entry) {
+  return (IsXexEntry(entry) ? g_xexShaderVertexInputs : g_shaderVertexInputs) + entry.vertexInputOffset;
+}
+
+const ShaderLiteral *ShaderLiteralsOf(const ShaderCacheEntry &entry) {
+  return (IsXexEntry(entry) ? g_xexShaderLiterals : g_shaderLiterals) + entry.literalOffset;
+}
+
+size_t XexShaderCacheEntries() { return XexCount(); }
 
 void ShaderBoolSpecMask(const ShaderCacheEntry &entry, uint32_t mask[8]) {
   std::fill(mask, mask + 8, 0u);
@@ -99,8 +152,7 @@ void ShaderBoolSpecMask(const ShaderCacheEntry &entry, uint32_t mask[8]) {
 #endif
   if (!IsVulkan() || entry.spirvSize == 0)
     return;
-  const uint8_t *cache = Decompress(g_spirv, g_compressedSpirvCache, g_spirvCacheCompressedSize,
-                                    g_spirvCacheDecompressedSize, "SPIR-V");
+  const uint8_t *cache = SpirvBlobFor(entry);  // android-port (vc12): main or XEX cache
   if (!cache)
     return;
   const uint8_t *smol = cache + entry.spirvOffset;
@@ -136,8 +188,7 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
 #endif
 
   if (IsVulkan()) {
-    const uint8_t *cache = Decompress(g_spirv, g_compressedSpirvCache, g_spirvCacheCompressedSize,
-                                      g_spirvCacheDecompressedSize, "SPIR-V");
+    const uint8_t *cache = SpirvBlobFor(entry);  // android-port (vc12): main or XEX cache
     if (!cache || entry.spirvSize == 0)
       return nullptr;
     const uint8_t *smol = cache + entry.spirvOffset;

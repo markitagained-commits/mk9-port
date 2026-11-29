@@ -78,3 +78,27 @@ The FPS counter overlay (on by default in the tester) adds `game X ms | render Y
   low, game / render / GPU ms, bottleneck, render resolution -> screen size.
 - `pass breaks` line: `merged into the open pass instead` = framebuffer changes over the very same attachments that
   continued the open render pass (cvar `mk9_pass_merge`, default on; set false in mk9.toml to compare).
+
+## Tester vc12 additions
+
+- `barriers` line: barriers recorded while a render pass was open, per frame, by what they were for:
+  - ended the pass: an attachment of the open pass moved to a copy/resolve source (a resolve or copy of the target
+    being drawn), an attachment moved to a read layout (the target sampled next), an attachment to another layout,
+    buffer barriers, a texture that is not an attachment leaving a read layout (a re-upload, or a sampled texture
+    becoming a target), to/from GENERAL (compute / storage);
+  - `hoisted before the pass (no break)`: barriers on textures that are not attachments of the open pass and that no
+    draw of the pass can have read (written before the pass began: by an earlier pass, a copy, an upload, or never),
+    recorded before the pass's begin instead of ending it (`into a read layout`: of them, the ones that make something
+    sampleable). cvar `mk9_barrier_hoist` (default on; `false` in mk9.toml = vc11 behaviour);
+  - `redundant same-layout`: barriers on a texture already in that (non-read) layout;
+  - `passes resumed on the attachments a barrier ended (splits)`: the real cost of a barrier break on a tiler: the
+    pass after it loads the very tiles the break stored. A barrier that ends a pass whose framebuffer changes next
+    anyway costs nothing extra;
+  - `draws dropped (shader in no cache)`.
+- Events: the first 4 barriers of each kind (then one in 4096) with the texture's size, format and layouts
+  (`barrier in an open pass #N: ...: pass ended` / `: hoisted before the pass`); `draw dropped: shader not in the shader
+  caches (VS ..., PS ...)` (first 12); `shader <hash>: from the XEX shader cache` (first 16); `movie: decoder buffer
+  <addr> ...` (once per buffer: whether a texture can alias it). `movie: GetOutput writes ...` is now logged for the
+  first 6 frames of each movie only.
+- Note on `don't-care` in the passes line: it counts LOAD ops. The learned depth STORE skip shows as `depth stores
+  dropped` in the pass breaks line.

@@ -496,6 +496,17 @@ void WriteWindow(double seconds) {
            c[pp::kPassBreakClearOnly] / rf, c[pp::kPassBreakOther] / rf, c[pp::kPassBreakSameTargets] / rf,
            c[pp::kPassBreaksMerged] / rf, c[pp::kLoadsSkippedInvalid] / rf, c[pp::kStoresSkippedDepth] / rf,
            (unsigned long long)c[pp::kDepthStoreMispredicts]);
+  // android-port (tester vc12): barriers recorded inside an open render pass, by kind, and what became of them.
+  o += Fmt("  barriers     : in an open pass a frame: ended it %.1f = attachment->copy/resolve src %.1f, attachment->read "
+           "%.1f, attachment->other %.1f, buffer %.1f, non-attachment leaving a read layout %.1f, GENERAL %.1f; hoisted "
+           "before the pass (no break) %.1f (into a read layout %.1f); redundant same-layout %.1f; passes resumed on the "
+           "attachments a barrier ended (splits) %.1f; draws dropped (shader in no cache) %.1f\n",
+           (c[pp::kBarrierAttachResolve] + c[pp::kBarrierAttachSample] + c[pp::kBarrierAttachOther] + c[pp::kBarrierBuffer] +
+            c[pp::kBarrierFromRead] + c[pp::kBarrierGeneral]) / rf,
+           c[pp::kBarrierAttachResolve] / rf, c[pp::kBarrierAttachSample] / rf, c[pp::kBarrierAttachOther] / rf,
+           c[pp::kBarrierBuffer] / rf, c[pp::kBarrierFromRead] / rf, c[pp::kBarrierGeneral] / rf,
+           c[pp::kBarriersHoisted] / rf, c[pp::kBarrierHoistToRead] / rf, c[pp::kBarrierRedundant] / rf,
+           c[pp::kPassResumedAfterBarrier] / rf, c[pp::kDrawsDroppedNoShader] / rf);
   o += Fmt("  decode pool  : %llu BC decode slices on worker threads, deepest queue %llu (window)\n",
            (unsigned long long)c[pp::kDecodeJobs], (unsigned long long)c[pp::kDecodeQueueMax]);
   o += Fmt("  textures     : %llu uploads (%.1f a frame); CPU untile/convert %.2f MB in %.1f ms; of it BC decoded on the "

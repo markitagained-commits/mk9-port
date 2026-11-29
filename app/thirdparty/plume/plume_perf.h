@@ -73,6 +73,18 @@ enum Counter : uint32_t {
   kPrebuildBuilt,         //   built by a worker
   // android-port (tester vc11)
   kPassBreaksMerged,      // framebuffer changes over the very same attachments that continued the open pass
+  // android-port (tester vc12): barriers recorded while a render pass was open, by what they were for.
+  kBarrierAttachResolve,  // an attachment of the open pass to COPY/RESOLVE_SOURCE (a resolve or copy of the target)
+  kBarrierAttachSample,   //   an attachment to SHADER_READ / DEPTH_READ (the target sampled next)
+  kBarrierAttachOther,    //   an attachment to another layout
+  kBarrierBuffer,         // buffer barriers (memexport, uploads)
+  kBarrierFromRead,       // a texture not attached, leaving a read layout (re-upload, target prep of a sampled texture)
+  kBarrierGeneral,        // a texture not attached, to or from GENERAL (compute / storage)
+  kBarrierRedundant,      // of all of them: a texture already in that (non-read) layout
+  kBarriersHoisted,       // texture barriers not touching the open pass moved before its begin (the pass stayed open)
+  kBarrierHoistToRead,    //   of them, into SHADER_READ / DEPTH_READ (something written earlier, sampled now)
+  kPassResumedAfterBarrier, // a pass begun on the same attachments as the pass a barrier had just ended (a split)
+  kDrawsDroppedNoShader,  // draws skipped because a shader is in no shader cache (Renut draw.cpp)
   kCounterCount
 };
 

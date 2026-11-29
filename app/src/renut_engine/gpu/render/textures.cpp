@@ -71,6 +71,25 @@ inline bool InMovieBuffer(u32 physical_base) {
   const u32 n = g_movie_buffer_bytes.load(std::memory_order_relaxed);
   return b && physical_base >= b && physical_base < b + n;
 }
+// android-port (vc12): the host-side decoder (mk9_movie.cpp GetOutput) writes each frame straight into guest memory
+// with memcpy, which no guest store, write watch or lock/unlock reports. It counts each frame here, and keeps the last
+// kMovieRing buffers it wrote (the player cycles through 5): a texture whose data overlaps one of them (the I420 frame:
+// Y, then U and V planes, possibly sampled as three 8-bit textures) is re-uploaded once per decoded frame, without a
+// hash, at its next bind.
+constexpr int kMovieRing = 8;
+std::atomic<uint64_t> g_movie_frame_seq{0};
+std::atomic<uint32_t> g_movie_ring_va[kMovieRing] = {}, g_movie_ring_bytes[kMovieRing] = {};
+std::atomic<uint32_t> g_movie_ring_next{0};
+// The decoder buffer (physical address, the GPU's view) the texture data [base, base + bytes) overlaps, or 0.
+inline u32 MovieRingOverlap(u32 physical_base, u32 bytes) {
+  for (int i = 0; i < kMovieRing; ++i) {
+    const u32 b = MoviePhysical(g_movie_ring_va[i].load(std::memory_order_relaxed));
+    const u32 n = g_movie_ring_bytes[i].load(std::memory_order_relaxed);
+    if (b && n && physical_base < b + n && physical_base + bytes > b)
+      return b;
+  }
+  return 0;
+}
 
 
 namespace {
@@ -1569,7 +1588,16 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     t.checked_frame = g_frame;
     if (MoviesOpen())
       DescribeMovieBind(texture_va, fetch, fetch.Tiled() ? "made from guest memory (tiled check)" : "made from guest memory (linear check)", &t);
-    if (!fetch.Tiled()) {
+    // android-port (vc12): data the movie decoder wrote behind every watch (see MovieRingOverlap): upload it once per
+    // decoded frame without hashing.
+    const uint64_t movie_seq = g_movie_frame_seq.load(std::memory_order_relaxed);
+    const u32 movie_base = fetch.BasePage() << 12;
+    const u32 movie_bytes = std::max<u32>(1u, t.width) * std::max<u32>(1u, t.height) * 4u;
+    if (MoviesOpen() && t.movie_frame_seq != movie_seq && MovieRingOverlap(movie_base, movie_bytes)) {
+      t.movie_frame_seq = movie_seq;
+      t.uploaded = Upload(t, fetch, false);
+      NoteMovieUpload(t, texture_va, fetch.Tiled());
+    } else if (!fetch.Tiled()) {
       RefreshLinearLocked(t, fetch);
     } else {
       // android-port (vc9): every byte while a movie plays (g_movies_open).
@@ -2107,8 +2135,33 @@ extern "C" void mk9_renut_movie_open() {
   ::renut::gpu::g_movies_open.fetch_add(1, std::memory_order_relaxed);
 }
 extern "C" void mk9_renut_movie_frame(uint32_t guest_va, uint32_t bytes) {
-  ::renut::gpu::g_movie_buffer_bytes.store(bytes, std::memory_order_relaxed);
-  ::renut::gpu::g_movie_buffer_va.store(guest_va, std::memory_order_relaxed);
+  using namespace ::renut::gpu;
+  g_movie_buffer_bytes.store(bytes, std::memory_order_relaxed);
+  g_movie_buffer_va.store(guest_va, std::memory_order_relaxed);
+  // android-port (vc12): remember the buffer in the ring (once per address) and count the frame, so every texture over
+  // it is uploaded again at its next bind (MovieRingOverlap).
+  bool known = false;
+  for (int i = 0; i < kMovieRing && !known; ++i)
+    known = g_movie_ring_va[i].load(std::memory_order_relaxed) == guest_va &&
+            g_movie_ring_bytes[i].load(std::memory_order_relaxed) == bytes;
+  if (!known) {
+    const uint32_t i = g_movie_ring_next.fetch_add(1, std::memory_order_relaxed) % kMovieRing;
+    g_movie_ring_bytes[i].store(bytes, std::memory_order_relaxed);
+    g_movie_ring_va[i].store(guest_va, std::memory_order_relaxed);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 10 && &mk9_perf_event_c) {
+      char line[200];
+      const u32 phys = MoviePhysical(guest_va);
+      if (phys)
+        std::snprintf(line, sizeof(line), "movie: decoder buffer %08X (physical %08X, %u bytes): textures over it are "
+                      "re-uploaded once per decoded frame", guest_va, phys, bytes);
+      else
+        std::snprintf(line, sizeof(line), "movie: decoder buffer %08X is in a virtual heap (%u bytes): no GPU texture "
+                      "can alias it, the player copies it (store-card / hash checks see that copy)", guest_va, bytes);
+      mk9_perf_event_c(line);
+    }
+  }
+  g_movie_frame_seq.fetch_add(1, std::memory_order_relaxed);
 }
 extern "C" void mk9_renut_movie_close() {
   if (::renut::gpu::g_movies_open.fetch_sub(1, std::memory_order_relaxed) <= 0)

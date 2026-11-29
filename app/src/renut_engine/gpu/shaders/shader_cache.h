@@ -90,3 +90,15 @@ extern const size_t g_dxilCacheDecompressedSize;
 extern const uint8_t g_compressedSpirvCache[];
 extern const size_t g_spirvCacheCompressedSize;
 extern const size_t g_spirvCacheDecompressedSize;
+
+// android-port (tester vc12): the shader containers embedded in the XEX (movie YUV shaders etc.), a second small cache
+// (out/pc/renut_gpu/shader_cache_xex.cpp, xex_shader_cache.sh). Weak: a build without that file links, with none.
+// Declared here so the generated file's const definitions get external linkage.
+extern ShaderCacheEntry g_xexShaderCacheEntries[] __attribute__((weak));
+extern const size_t g_xexShaderCacheEntryCount __attribute__((weak));
+extern ShaderVertexInput g_xexShaderVertexInputs[] __attribute__((weak));
+extern ShaderLiteral g_xexShaderLiterals[] __attribute__((weak));
+extern const uint8_t g_xexCompressedSpirvCache[] __attribute__((weak));
+extern const size_t g_xexSpirvCacheCompressedSize __attribute__((weak));
+extern const size_t g_xexSpirvCacheDecompressedSize __attribute__((weak));
+extern const uint32_t g_xexShaderCacheLayout __attribute__((weak));

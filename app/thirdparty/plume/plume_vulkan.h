@@ -451,6 +451,23 @@ namespace plume {
         void endActiveRenderPass(PassBreak reason = PassBreak::Other);
         bool passDrew = false;           // the active pass recorded a draw
         bool passDepthStoreSkip = false; // the active pass ends its depth/stencil with DONT_CARE
+        // android-port (tester vc12): deferred pass recording. While a render pass is open its commands are kept in
+        // deferredOps (played at its end, in order, right after vkCmdBeginRenderPass) so that a barrier on a texture
+        // the pass does not use as an attachment, and that no draw of the pass can have read, is recorded BEFORE the
+        // pass begins (hoistedImageBarriers) instead of ending it (on a tiler every pass break stores every tile and
+        // the pass after loads them all back). cvar mk9_barrier_hoist.
+        bool passDeferred = false;
+        std::vector<uint8_t> deferredOps;
+        std::vector<VkImageMemoryBarrier> hoistedImageBarriers;
+        VkPipelineStageFlags hoistedSrcStages = 0;
+        VkPipelineStageFlags hoistedDstStages = 0;
+        template <typename F> void rec(const F &f, const void *extra = nullptr, size_t extraBytes = 0);
+        void playDeferredPass();
+        bool hoistBarriers(RenderBarrierStages stages, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount);
+        // The attachments of the last pass a barrier ended (a later pass over them is a split, perf).
+        const VulkanFramebuffer *barrierEndedFramebuffer = nullptr;
+        // vkCmdSetBlendConstants in order with the deferred pass (Renut sets it through the raw command buffer).
+        void setBlendConstants(const float rgba[4]);
         void setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex);
     };
 

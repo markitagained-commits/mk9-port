@@ -19,6 +19,12 @@ uint64_t HashShaderContainer(const uint8_t *container);
 
 const ShaderCacheEntry *FindShaderEntry(uint64_t hash);
 
+// android-port (vc12): an entry's vertex inputs / literals (the main cache's tables or the XEX cache's).
+const ShaderVertexInput *ShaderVertexInputsOf(const ShaderCacheEntry &entry);
+const ShaderLiteral *ShaderLiteralsOf(const ShaderCacheEntry &entry);
+// Entries in the XEX shader cache linked into this build (0: none).
+size_t XexShaderCacheEntries();
+
 // Builds the active backend's shader from a cache entry (decompressing the
 // cache on first use). nullptr on failure.
 std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *device,

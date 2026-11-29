@@ -487,10 +487,10 @@ bool SetBlendConstant(plume::RenderCommandList *cmd, const float rgba[4]) {
   // banjo-nx (banjo_renut_record_worker): on the proxy it is recorded; the worker sets it on the real list.
   if (vkCmdSetBlendConstants && banjo::renut_gpu::record::SetBlendConstants(cmd, rgba))
     return true;
-  VkCommandBuffer vk = static_cast<plume::VulkanCommandList *>(cmd)->vk;
-  if (!vk || !vkCmdSetBlendConstants)
+  auto *vcl = static_cast<plume::VulkanCommandList *>(cmd);
+  if (!vcl->vk || !vkCmdSetBlendConstants)
     return false;
-  vkCmdSetBlendConstants(vk, rgba);
+  vcl->setBlendConstants(rgba);  // android-port (vc12): in order with plume's deferred render pass
   return true;
 }
 

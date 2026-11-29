@@ -309,9 +309,9 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
     case kWriteTimestamp: { const QueryHead &q = At<QueryHead>(p); cmd->writeTimestamp(q.pool, q.first); break; }
     case kBlendConstants: {
       const Floats4 &f = At<Floats4>(p);
-      VkCommandBuffer vk = static_cast<plume::VulkanCommandList *>(cmd)->vk;
-      if (vk && vkCmdSetBlendConstants)
-        vkCmdSetBlendConstants(vk, f.v);
+      auto *vcl = static_cast<plume::VulkanCommandList *>(cmd);
+      if (vcl->vk && vkCmdSetBlendConstants)
+        vcl->setBlendConstants(f.v);  // android-port (vc12): in order with plume's deferred render pass
       break;
     }
     default:

@@ -177,7 +177,7 @@ const VertexDeclarationRecord *ShaderFetchDeclarationLocked(ShaderRecord &vs) {
   if (!vs.entry || !vs.entry->vertexInputCount)
     return nullptr;
   auto declaration = std::make_unique<VertexDeclarationRecord>();
-  const ShaderVertexInput *inputs = g_shaderVertexInputs + vs.entry->vertexInputOffset;
+  const ShaderVertexInput *inputs = ShaderVertexInputsOf(*vs.entry);
   for (u32 i = 0; i < vs.entry->vertexInputCount; ++i) {
     const ShaderVertexInput &input = inputs[i];
     // Stream n's fetch constant is Xenos index 95 - n (d3d::StreamFetchIndex).

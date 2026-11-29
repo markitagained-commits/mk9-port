@@ -2,6 +2,7 @@
  * @file    gpu/render/draw.cpp
  */
 #include <plume_perf.h>  // android-port (vc8): the tester profiler
+extern "C" __attribute__((weak)) void mk9_perf_event_c(const char *line);  // android-port (vc12): perf.txt events
 #include "renut_engine/perf/mk9_perf.h"  // android-port (vc10)
 #include "renut_engine/gpu/render/draw.h"
 
@@ -1672,7 +1673,7 @@ UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32
   uint32_t need = summary.bytes;
   if (literals) {
     for (u32 i = 0; i < literals->literalCount; ++i) {
-      const ShaderLiteral &l = g_shaderLiterals[literals->literalOffset + i];
+      const ShaderLiteral &l = ShaderLiteralsOf(*literals)[i];
       if (l.reg < 256)
         need = std::max(need, (l.reg + 1) * 16u);
     }
@@ -1703,7 +1704,7 @@ UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32
   last.literals = literals;
   if (literals) {
     for (u32 i = 0; i < literals->literalCount; ++i) {
-      const ShaderLiteral &l = g_shaderLiterals[literals->literalOffset + i];
+      const ShaderLiteral &l = ShaderLiteralsOf(*literals)[i];
       if (l.reg >= 256)
         continue;
       std::memcpy(out + l.reg * 16, l.value, 16);
@@ -1852,7 +1853,7 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
         word = 0;
     }
     for (u32 i = 0; i < literals->literalCount; ++i) {
-      const ShaderLiteral &l = g_shaderLiterals[literals->literalOffset + i];
+      const ShaderLiteral &l = ShaderLiteralsOf(*literals)[i];
       if (l.reg >= 256)
         continue;
       plume::Deko3DPushUniform(cmd, ubo, kFloatConstantsUboBytes, l.reg * 16, l.value, 16);
@@ -1891,7 +1892,7 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     }
     if (literals) {
       for (u32 i = 0; i < literals->literalCount && ok; ++i) {
-        const u32 reg = g_shaderLiterals[literals->literalOffset + i].reg;
+        const u32 reg = ShaderLiteralsOf(*literals)[i].reg;
         ok = reg >= 256 || (last.literals == literals && ((last.literal_regs[reg / 32] >> (reg % 32)) & 1));
       }
     }
@@ -2878,7 +2879,7 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
                          SharedConstants &sc) {
   if (!vs.entry)
     return 0;
-  const ShaderVertexInput *inputs = g_shaderVertexInputs + vs.entry->vertexInputOffset;
+  const ShaderVertexInput *inputs = ShaderVertexInputsOf(*vs.entry);
   const u32 count = std::min<u32>(vs.entry->vertexInputCount, kMaxBoundFetches);
   // banjo-nx (2026-10-19, render-thread proposal 21): whether the shader has any input fetched by another index, once
   // per shader entry (static): most have none, and their draws skip the scan of cold input records.
@@ -3204,7 +3205,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.layout_hash = declaration->layout_hash;
   // mk9-nx (2026-10-21, mk9_bound_fetch_spec): the bound elements' types, as DescribeBoundFetches gives the shader.
   if (REXCVAR_GET(mk9_bound_fetch_spec) && vs->entry) {
-    const ShaderVertexInput *inputs = g_shaderVertexInputs + vs->entry->vertexInputOffset;
+    const ShaderVertexInput *inputs = ShaderVertexInputsOf(*vs->entry);
     const u32 count = std::min<u32>(vs->entry->vertexInputCount, kMaxBoundFetches);
     for (u32 i = 0; i < count && i < 16; ++i) {
       if (!(inputs[i].flags & kVertexInputBoundFetch))
@@ -4353,8 +4354,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 
   plume::RenderShader *host_vs = GetHostShader(vs);
   plume::RenderShader *host_ps = ps ? GetHostShader(ps) : nullptr;
-  if (!host_vs || (ps && !host_ps))
+  if (!host_vs || (ps && !host_ps)) {
+    // android-port (vc12): dropped draws are what made the intro movies black (their shaders live in the XEX, not in
+    // a game package): counted, and the first few shader pairs named in perf.txt.
+    plume::perf::Add(plume::perf::kDrawsDroppedNoShader);
+    static uint32_t dropped_logged = 0;
+    if (dropped_logged < 12 && &mk9_perf_event_c) {
+      ++dropped_logged;
+      char line[160];
+      std::snprintf(line, sizeof(line), "draw dropped: shader not in the shader caches (VS %016llX%s, PS %016llX%s)",
+                    (unsigned long long)vs->hash, host_vs ? "" : " missing", (unsigned long long)(ps ? ps->hash : 0),
+                    (ps && !host_ps) ? " missing" : "");
+      mk9_perf_event_c(line);
+    }
     return false;  // missing from the shader cache (captured for the next build)
+  }
 
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's targets when the device's target words (bytes
   // 12816-12835) did not change, no target was built, retired or rebound since (the surface epoch), and the targets'

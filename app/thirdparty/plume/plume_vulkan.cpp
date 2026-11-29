@@ -85,6 +85,14 @@ namespace plume {
         SameTargetMerge.store(enabled, std::memory_order_relaxed);
     }
 
+    // android-port (tester vc12): barriers that do not touch the open pass are recorded before it (VulkanCommandList
+    // passDeferred, hoistedImageBarriers) instead of ending it.
+    static std::atomic<bool> BarrierHoist{ true };
+
+    void SetVulkanBarrierHoist(bool enabled) {
+        BarrierHoist.store(enabled, std::memory_order_relaxed);
+    }
+
     void SetVulkanDepthStoreSkip(bool enabled) {
         DepthStoreSkip.store(enabled, std::memory_order_relaxed);
     }
@@ -3562,6 +3570,70 @@ namespace plume {
         }
     }
 
+    // android-port (tester vc12): one recorded command of a deferred pass: a function that plays it, the size of the
+    // whole record, then the (trivially copyable) lambda and the extra bytes it reads (arrays the call points at).
+    struct DeferredOpHeader {
+        void (*play)(VkCommandBuffer, const uint8_t *);
+        uint32_t size;
+        uint32_t pad;
+    };
+
+    static constexpr size_t deferAlign(size_t n) { return (n + 15) & ~size_t(15); }
+
+    template <typename F>
+    void VulkanCommandList::rec(const F &f, const void *extra, size_t extraBytes) {
+        static_assert(std::is_trivially_copyable_v<F>, "a deferred command copies its lambda as bytes");
+        if (!passDeferred) {
+            f(vk, static_cast<const uint8_t *>(extra));
+            return;
+        }
+
+        constexpr size_t fnOffset = deferAlign(sizeof(DeferredOpHeader));
+        constexpr size_t extraOffset = deferAlign(fnOffset + sizeof(F));
+        const size_t total = deferAlign(extraOffset + extraBytes);
+        const size_t at = deferredOps.size();
+        deferredOps.resize(at + total);
+        uint8_t *p = deferredOps.data() + at;
+        DeferredOpHeader h = {};
+        h.play = [](VkCommandBuffer cb, const uint8_t *op) {
+            const F *fn = reinterpret_cast<const F *>(op + fnOffset);
+            (*fn)(cb, op + extraOffset);
+        };
+        h.size = uint32_t(total);
+        memcpy(p, &h, sizeof(h));
+        memcpy(p + fnOffset, &f, sizeof(F));
+        if (extraBytes != 0) {
+            memcpy(p + extraOffset, extra, extraBytes);
+        }
+    }
+
+    // The deferred pass: the hoisted barriers first (before the pass begins), then its commands from
+    // vkCmdBeginRenderPass on. The caller records vkCmdEndRenderPass.
+    void VulkanCommandList::playDeferredPass() {
+        if (!hoistedImageBarriers.empty()) {
+            vkCmdPipelineBarrier(vk, hoistedSrcStages, hoistedDstStages, 0, 0, nullptr, 0, nullptr, uint32_t(hoistedImageBarriers.size()), hoistedImageBarriers.data());
+            hoistedImageBarriers.clear();
+        }
+        hoistedSrcStages = 0;
+        hoistedDstStages = 0;
+        const uint8_t *p = deferredOps.data();
+        const uint8_t *end = p + deferredOps.size();
+        while (p < end) {
+            DeferredOpHeader h;
+            memcpy(&h, p, sizeof(h));
+            h.play(vk, p);
+            p += h.size;
+        }
+        deferredOps.clear();
+        passDeferred = false;
+    }
+
+    void VulkanCommandList::setBlendConstants(const float rgba[4]) {
+        struct Rgba { float v[4]; } c;
+        memcpy(c.v, rgba, sizeof(c.v));
+        rec([c](VkCommandBuffer cb, const uint8_t *) { vkCmdSetBlendConstants(cb, c.v); });
+    }
+
     void VulkanCommandList::resetStateCache() {
         boundGraphicsPipeline = VK_NULL_HANDLE;
         boundComputePipeline = VK_NULL_HANDLE;
@@ -3618,6 +3690,15 @@ namespace plume {
         targetFramebuffer = nullptr;
         activeRenderPass = VK_NULL_HANDLE;
         pendingLoadKey = 0;
+        passDeferred = false;  // android-port (vc12)
+        deferredOps.clear();
+        hoistedImageBarriers.clear();
+        hoistedSrcStages = 0;
+        hoistedDstStages = 0;
+        barrierEndedFramebuffer = nullptr;
+        if (deferredOps.capacity() < (256u << 10)) {
+            deferredOps.reserve(256u << 10);
+        }
         vkResetCommandBuffer(vk, 0);
 
         VkCommandBufferBeginInfo beginInfo = {};
@@ -3644,6 +3725,162 @@ namespace plume {
         activeComputePipelineLayout = nullptr;
         activeGraphicsPipelineLayout = nullptr;
         activeRaytracingPipelineLayout = nullptr;
+    }
+
+    // android-port (tester vc12): layouts in which a draw of the open pass may have read (or written, GENERAL) a texture
+    // that is not one of its attachments. A texture in any other layout was last used before the pass began.
+    static bool drawVisibleLayout(RenderTextureLayout l) {
+        return (l == RenderTextureLayout::SHADER_READ) || (l == RenderTextureLayout::DEPTH_READ) || (l == RenderTextureLayout::GENERAL) ||
+               (l == RenderTextureLayout::PRESENT);
+    }
+
+    static const char *layoutName(RenderTextureLayout l) {
+        switch (l) {
+        case RenderTextureLayout::UNKNOWN: return "UNKNOWN";
+        case RenderTextureLayout::GENERAL: return "GENERAL";
+        case RenderTextureLayout::SHADER_READ: return "SHADER_READ";
+        case RenderTextureLayout::COLOR_WRITE: return "COLOR_WRITE";
+        case RenderTextureLayout::DEPTH_WRITE: return "DEPTH_WRITE";
+        case RenderTextureLayout::DEPTH_READ: return "DEPTH_READ";
+        case RenderTextureLayout::COPY_SOURCE: return "COPY_SOURCE";
+        case RenderTextureLayout::COPY_DEST: return "COPY_DEST";
+        case RenderTextureLayout::RESOLVE_SOURCE: return "RESOLVE_SOURCE";
+        case RenderTextureLayout::RESOLVE_DEST: return "RESOLVE_DEST";
+        case RenderTextureLayout::PRESENT: return "PRESENT";
+        default: return "other";
+        }
+    }
+
+    extern "C" __attribute__((weak)) void mk9_perf_event_c(const char *line);
+
+    // The first few barriers of each kind as perf.txt events (then one in 4096).
+    static void noteBarrierKind(perf::Counter kind, const char *what, const VulkanTexture *t, RenderTextureLayout to, uint32_t textures, uint32_t buffers, bool hoisted) {
+        static std::atomic<uint32_t> seen[perf::kCounterCount] = {};
+        const uint32_t n = seen[kind].fetch_add(1, std::memory_order_relaxed);
+        if (!perf::On() || (&mk9_perf_event_c == nullptr) || ((n >= 4) && ((n & 4095u) != 0))) {
+            return;
+        }
+        char line[320];
+        if (t != nullptr) {
+            snprintf(line, sizeof(line), "barrier in an open pass #%u: %s: texture %ux%u fmt %u%s %s -> %s (%u textures, %u buffers in the call)%s",
+                     n + 1, what, t->desc.width, t->desc.height, uint32_t(t->desc.format), isDepthTexture(t) ? " depth" : "",
+                     layoutName(t->textureLayout), layoutName(to), textures, buffers, hoisted ? ": hoisted before the pass" : ": pass ended");
+        } else {
+            snprintf(line, sizeof(line), "barrier in an open pass #%u: %s (%u textures, %u buffers in the call)%s", n + 1, what, textures, buffers,
+                     hoisted ? ": hoisted before the pass" : ": pass ended");
+        }
+        mk9_perf_event_c(line);
+    }
+
+    // Classifies a barrier recorded while a pass is open and, when it can be, records it before the pass's begin
+    // (hoistedImageBarriers) and returns true: the pass stays open.
+    bool VulkanCommandList::hoistBarriers(RenderBarrierStages stages, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) {
+        const VulkanFramebuffer *fb = targetFramebuffer;
+        // What the call is for: the first texture that decides it (an attachment beats everything else).
+        perf::Counter kind = perf::kCounterCount;
+        const VulkanTexture *kindTexture = nullptr;
+        RenderTextureLayout kindTo = RenderTextureLayout::UNKNOWN;
+        bool hoistable = passDeferred && (bufferBarriersCount == 0) && (textureBarriersCount > 0);
+        bool redundant = false, toRead = false;
+        for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            const VulkanTexture *t = static_cast<const VulkanTexture *>(textureBarriers[i].texture);
+            if (t == nullptr) {
+                continue;
+            }
+            const RenderTextureLayout to = textureBarriers[i].layout;
+            const RenderTextureLayout from = t->textureLayout;
+            redundant = redundant || (from == to);
+            toRead = toRead || (to == RenderTextureLayout::SHADER_READ) || (to == RenderTextureLayout::DEPTH_READ);
+            if (fb->contains(t)) {
+                hoistable = false;
+                const perf::Counter k = ((to == RenderTextureLayout::COPY_SOURCE) || (to == RenderTextureLayout::RESOLVE_SOURCE)) ? perf::kBarrierAttachResolve
+                                      : ((to == RenderTextureLayout::SHADER_READ) || (to == RenderTextureLayout::DEPTH_READ)) ? perf::kBarrierAttachSample
+                                                                                                                              : perf::kBarrierAttachOther;
+                if ((kind == perf::kCounterCount) || (kind == perf::kBarrierFromRead) || (kind == perf::kBarrierGeneral)) {
+                    kind = k;
+                    kindTexture = t;
+                    kindTo = to;
+                }
+            } else if (drawVisibleLayout(from) || (to == RenderTextureLayout::GENERAL)) {
+                hoistable = false;
+                if (kind == perf::kCounterCount) {
+                    kind = ((from == RenderTextureLayout::GENERAL) || (to == RenderTextureLayout::GENERAL)) ? perf::kBarrierGeneral : perf::kBarrierFromRead;
+                    kindTexture = t;
+                    kindTo = to;
+                }
+            } else if (kindTexture == nullptr) {
+                kindTexture = t;
+                kindTo = to;
+            }
+        }
+        if (bufferBarriersCount != 0) {
+            hoistable = false;
+            if ((kind == perf::kCounterCount) || (kind == perf::kBarrierFromRead) || (kind == perf::kBarrierGeneral)) {
+                kind = perf::kBarrierBuffer;
+                kindTexture = nullptr;
+            }
+        }
+        if (redundant) {
+            perf::Add(perf::kBarrierRedundant);
+        }
+
+        if (!hoistable) {
+            if (kind == perf::kCounterCount) {
+                kind = perf::kBarrierFromRead;  // hoisting off (mk9_barrier_hoist), or an empty call
+            }
+            perf::Add(kind);
+            static const char *const kNames[] = { "an attachment of the open pass to a copy/resolve source", "an attachment of the open pass to a read layout",
+                                                  "an attachment of the open pass to another layout", "buffer barriers", "a texture not attached, leaving a read layout",
+                                                  "a texture not attached, to/from GENERAL" };
+            const uint32_t idx = uint32_t(kind) - uint32_t(perf::kBarrierAttachResolve);
+            noteBarrierKind(kind, idx < 6 ? kNames[idx] : "other", kindTexture, kindTo, textureBarriersCount, bufferBarriersCount, false);
+            return false;
+        }
+
+        // Hoist: the same Vulkan barrier the normal path makes, recorded before the pass's begin.
+        const bool geometryEnabled = queue->device->capabilities.geometryShader;
+        const bool rtEnabled = queue->device->capabilities.raytracing;
+        const bool preciseBarriers = PreciseBarriers.load(std::memory_order_relaxed);
+        hoistedDstStages |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | toStageFlags(stages, geometryEnabled, rtEnabled);
+        hoistedSrcStages |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            const RenderTextureBarrier &textureBarrier = textureBarriers[i];
+            VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarrier.texture);
+            if (interfaceTexture == nullptr) {
+                continue;
+            }
+            VkImageMemoryBarrier imageMemoryBarrier = {};
+            imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            imageMemoryBarrier.image = interfaceTexture->vk;
+            if (preciseBarriers && stagesCover(stages, toDstAccess(textureBarrier.layout))) {
+                imageMemoryBarrier.srcAccessMask = toSrcAccess(interfaceTexture->textureLayout);
+                imageMemoryBarrier.dstAccessMask = toDstAccess(textureBarrier.layout);
+            }
+            else {
+                imageMemoryBarrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                imageMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            }
+            imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imageMemoryBarrier.oldLayout = toImageLayout(interfaceTexture->textureLayout);
+            imageMemoryBarrier.newLayout = toImageLayout(textureBarrier.layout);
+            imageMemoryBarrier.subresourceRange.levelCount = interfaceTexture->desc.mipLevels;
+            imageMemoryBarrier.subresourceRange.layerCount = interfaceTexture->desc.arraySize;
+            imageMemoryBarrier.subresourceRange.aspectMask = toAspectFlags(interfaceTexture->desc.format, interfaceTexture->desc.flags);
+            hoistedImageBarriers.emplace_back(imageMemoryBarrier);
+            hoistedSrcStages |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
+            interfaceTexture->textureLayout = textureBarrier.layout;
+            interfaceTexture->barrierStages = stages;
+            if ((textureBarrier.layout != RenderTextureLayout::COLOR_WRITE) && (textureBarrier.layout != RenderTextureLayout::DEPTH_WRITE)) {
+                interfaceTexture->contentsDiscarded = false;
+            }
+        }
+        perf::Add(perf::kBarriersHoisted);
+        if (toRead) {
+            perf::Add(perf::kBarrierHoistToRead);
+        }
+        noteBarrierKind(perf::kBarriersHoisted, "a texture not attached, written before the pass began", kindTexture, kindTo, textureBarriersCount, 0, true);
+        return true;
     }
 
     void VulkanCommandList::barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) {
@@ -3694,6 +3931,16 @@ namespace plume {
                     t->barrierStages |= stages;
                 }
                 perf::Add(perf::kPassBreaksAvoided);
+                return;
+            }
+        }
+
+        // android-port (tester vc12): a barrier while a render pass is open. Counted by what it is for (perf.txt
+        // "barriers" line, first ones of each kind as events), and, when every texture in it is outside the pass's
+        // attachments and in a layout no draw of the pass can have read it in (it was written before the pass began:
+        // by an earlier pass, a copy, an upload, or never), recorded BEFORE the pass begins instead of ending it.
+        if ((activeRenderPass != VK_NULL_HANDLE) && (targetFramebuffer != nullptr)) {
+            if (hoistBarriers(stages, bufferBarriersCount, textureBarriers, textureBarriersCount)) {
                 return;
             }
         }
@@ -3785,6 +4032,11 @@ namespace plume {
 
     void VulkanCommandList::dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) {
         assert(activeComputePipelineLayout != nullptr);
+        // android-port (vc12): a barrier before it may have been hoisted (the pass stayed open): a dispatch is never
+        // inside a render pass.
+        if (activeRenderPass != VK_NULL_HANDLE) {
+            endActiveRenderPass(PassBreak::Barrier);
+        }
 
         vkCmdDispatch(vk, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
     }
@@ -3829,7 +4081,9 @@ namespace plume {
         passDrew = true;
 
         perf::Add(perf::kDraws);
-        vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
+        rec([vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation](VkCommandBuffer cb, const uint8_t *) {
+            vkCmdDraw(cb, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
+        });
     }
     
     void VulkanCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
@@ -3838,7 +4092,9 @@ namespace plume {
         passDrew = true;
 
         perf::Add(perf::kDraws);
-        vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
+        rec([indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation](VkCommandBuffer cb, const uint8_t *) {
+            vkCmdDrawIndexed(cb, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
+        });
     }
 
     void VulkanCommandList::setPipeline(const RenderPipeline *pipeline) {
@@ -3849,7 +4105,8 @@ namespace plume {
         case VulkanPipeline::Type::Compute: {
             const VulkanComputePipeline *computePipeline = static_cast<const VulkanComputePipeline *>(interfacePipeline);
             if (computePipeline->vk != boundComputePipeline) {
-                vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline->vk);
+                const VkPipeline pl = computePipeline->vk;
+                rec([pl](VkCommandBuffer cb, const uint8_t *) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl); });
                 boundComputePipeline = computePipeline->vk;
             }
 
@@ -3860,7 +4117,8 @@ namespace plume {
             perf::Add(perf::kPipelineBindCalls);
             if (graphicsPipeline->vk != boundGraphicsPipeline) {
                 perf::Add(perf::kPipelineBinds);
-                vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline->vk);
+                const VkPipeline pl = graphicsPipeline->vk;
+                rec([pl](VkCommandBuffer cb, const uint8_t *) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl); });
                 boundGraphicsPipeline = graphicsPipeline->vk;
 
                 // Binding a pipeline whose depth bias is static makes the dynamic value undefined.
@@ -3873,7 +4131,8 @@ namespace plume {
         }
         case VulkanPipeline::Type::Raytracing: {
             const VulkanRaytracingPipeline *raytracingPipeline = static_cast<const VulkanRaytracingPipeline *>(interfacePipeline);
-            vkCmdBindPipeline(vk, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, raytracingPipeline->vk);
+            const VkPipeline pl = raytracingPipeline->vk;
+            rec([pl](VkCommandBuffer cb, const uint8_t *) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl); });
             break;
         }
         default:
@@ -3893,7 +4152,10 @@ namespace plume {
         assert(rangeIndex < activeComputePipelineLayout->pushConstantRanges.size());
         
         const VkPushConstantRange &range = activeComputePipelineLayout->pushConstantRanges[rangeIndex];
-        vkCmdPushConstants(vk, activeComputePipelineLayout->vk, range.stageFlags & VK_SHADER_STAGE_COMPUTE_BIT, range.offset + offset, size == 0 ? range.size : size, data);
+        const VkPipelineLayout layout = activeComputePipelineLayout->vk;
+        const VkShaderStageFlags stageFlags = range.stageFlags & VK_SHADER_STAGE_COMPUTE_BIT;
+        const uint32_t at = range.offset + offset, bytes = size == 0 ? range.size : size;
+        rec([layout, stageFlags, at, bytes](VkCommandBuffer cb, const uint8_t *x) { vkCmdPushConstants(cb, layout, stageFlags, at, bytes, x); }, data, bytes);
     }
 
     void VulkanCommandList::setComputeDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
@@ -3911,7 +4173,10 @@ namespace plume {
         assert(rangeIndex < activeGraphicsPipelineLayout->pushConstantRanges.size());
 
         const VkPushConstantRange &range = activeGraphicsPipelineLayout->pushConstantRanges[rangeIndex];
-        vkCmdPushConstants(vk, activeGraphicsPipelineLayout->vk, range.stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS, range.offset + offset, size == 0 ? range.size : size, data);
+        const VkPipelineLayout layout = activeGraphicsPipelineLayout->vk;
+        const VkShaderStageFlags stageFlags = range.stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS;
+        const uint32_t at = range.offset + offset, bytes = size == 0 ? range.size : size;
+        rec([layout, stageFlags, at, bytes](VkCommandBuffer cb, const uint8_t *x) { vkCmdPushConstants(cb, layout, stageFlags, at, bytes, x); }, data, bytes);
     }
 
     void VulkanCommandList::setGraphicsDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
@@ -3936,7 +4201,10 @@ namespace plume {
         const VkShaderStageFlags raytracingStageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
             VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
 
-        vkCmdPushConstants(vk, activeRaytracingPipelineLayout->vk, range.stageFlags & raytracingStageFlags, range.offset + offset, size == 0 ? range.size : size, data);
+        const VkPipelineLayout layout = activeRaytracingPipelineLayout->vk;
+        const VkShaderStageFlags stageFlags = range.stageFlags & raytracingStageFlags;
+        const uint32_t at = range.offset + offset, bytes = size == 0 ? range.size : size;
+        rec([layout, stageFlags, at, bytes](VkCommandBuffer cb, const uint8_t *x) { vkCmdPushConstants(cb, layout, stageFlags, at, bytes, x); }, data, bytes);
     }
 
     void VulkanCommandList::setRaytracingDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
@@ -3952,7 +4220,8 @@ namespace plume {
                 return;
             }
 
-            vkCmdBindIndexBuffer(vk, buffer, view->buffer.offset, indexType);
+            const VkDeviceSize indexOffset = view->buffer.offset;
+            rec([buffer, indexOffset, indexType](VkCommandBuffer cb, const uint8_t *) { vkCmdBindIndexBuffer(cb, buffer, indexOffset, indexType); });
             boundIndexBuffer = buffer;
             boundIndexOffset = view->buffer.offset;
             boundIndexType = indexType;
@@ -3999,7 +4268,24 @@ namespace plume {
                 return;
             }
 
-            vkCmdBindVertexBuffers(vk, startSlot, viewCount, buffers, offsets);
+            if (passDeferred) {
+                thread_local std::vector<uint8_t> packed;
+                packed.resize(viewCount * (sizeof(VkBuffer) + sizeof(VkDeviceSize)));
+                memcpy(packed.data(), buffers, viewCount * sizeof(VkBuffer));
+                memcpy(packed.data() + viewCount * sizeof(VkBuffer), offsets, viewCount * sizeof(VkDeviceSize));
+                rec([startSlot, viewCount](VkCommandBuffer cb, const uint8_t *x) {
+                    VkBuffer b[64];
+                    VkDeviceSize o[64];
+                    for (uint32_t done = 0; done < viewCount; done += 64) {
+                        const uint32_t n = (viewCount - done) < 64 ? (viewCount - done) : 64;
+                        memcpy(b, x + done * sizeof(VkBuffer), n * sizeof(VkBuffer));
+                        memcpy(o, x + viewCount * sizeof(VkBuffer) + done * sizeof(VkDeviceSize), n * sizeof(VkDeviceSize));
+                        vkCmdBindVertexBuffers(cb, startSlot + done, n, b, o);
+                    }
+                }, packed.data(), packed.size());
+            } else {
+                vkCmdBindVertexBuffers(vk, startSlot, viewCount, buffers, offsets);
+            }
 
             if (cacheable) {
                 for (uint32_t i = 0; i < viewCount; i++) {
@@ -4021,7 +4307,13 @@ namespace plume {
             }
 
             if (!viewportVector.empty()) {
-                vkCmdSetViewport(vk, 0, uint32_t(viewportVector.size()), viewportVector.data());
+                const uint32_t n = uint32_t(viewportVector.size());
+                rec([n](VkCommandBuffer cb, const uint8_t *x) {
+                    VkViewport v[16];
+                    const uint32_t m = n < 16 ? n : 16;
+                    memcpy(v, x, m * sizeof(VkViewport));
+                    vkCmdSetViewport(cb, 0, m, v);
+                }, viewportVector.data(), n * sizeof(VkViewport));
             }
 
             viewportBound = false;
@@ -4033,7 +4325,7 @@ namespace plume {
                 return;
             }
 
-            vkCmdSetViewport(vk, 0, 1, &viewport);
+            rec([viewport](VkCommandBuffer cb, const uint8_t *) { vkCmdSetViewport(cb, 0, 1, &viewport); });
             boundViewport = viewport;
             viewportBound = true;
         }
@@ -4049,7 +4341,13 @@ namespace plume {
             }
 
             if (!scissorVector.empty()) {
-                vkCmdSetScissor(vk, 0, uint32_t(scissorVector.size()), scissorVector.data());
+                const uint32_t n = uint32_t(scissorVector.size());
+                rec([n](VkCommandBuffer cb, const uint8_t *x) {
+                    VkRect2D r[16];
+                    const uint32_t m = n < 16 ? n : 16;
+                    memcpy(r, x, m * sizeof(VkRect2D));
+                    vkCmdSetScissor(cb, 0, m, r);
+                }, scissorVector.data(), n * sizeof(VkRect2D));
             }
 
             scissorBound = false;
@@ -4061,7 +4359,7 @@ namespace plume {
                 return;
             }
 
-            vkCmdSetScissor(vk, 0, 1, &scissor);
+            rec([scissor](VkCommandBuffer cb, const uint8_t *) { vkCmdSetScissor(cb, 0, 1, &scissor); });
             boundScissor = scissor;
             scissorBound = true;
         }
@@ -4117,7 +4415,7 @@ namespace plume {
     }
 
     void VulkanCommandList::setStencilReference(uint32_t reference) {
-        vkCmdSetStencilReference(vk, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+        rec([reference](VkCommandBuffer cb, const uint8_t *) { vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, reference); });
     }
 
     void VulkanCommandList::setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) {
@@ -4126,7 +4424,7 @@ namespace plume {
             return;
         }
 
-        vkCmdSetDepthBias(vk, depthBias, depthBiasClamp, slopeScaledDepthBias);
+        rec([depthBias, depthBiasClamp, slopeScaledDepthBias](VkCommandBuffer cb, const uint8_t *) { vkCmdSetDepthBias(cb, depthBias, depthBiasClamp, slopeScaledDepthBias); });
         memcpy(boundDepthBias, values, sizeof(values));
         depthBiasBound = true;
     }
@@ -4203,7 +4501,17 @@ namespace plume {
         rgba[3] = colorValue.a;
         attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         attachment.colorAttachment = attachmentIndex;
-        vkCmdClearAttachments(vk, 1, &attachment, uint32_t(rectVector.size()), rectVector.data());
+        {
+            const uint32_t n = uint32_t(rectVector.size());
+            rec([attachment, n](VkCommandBuffer cb, const uint8_t *x) {
+                VkClearRect r[16];
+                for (uint32_t done = 0; done < n; done += 16) {
+                    const uint32_t m = (n - done) < 16 ? (n - done) : 16;
+                    memcpy(r, x + done * sizeof(VkClearRect), m * sizeof(VkClearRect));
+                    vkCmdClearAttachments(cb, 1, &attachment, m, r);
+                }
+            }, rectVector.data(), n * sizeof(VkClearRect));
+        }
     }
 
     void VulkanCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) {
@@ -4247,7 +4555,17 @@ namespace plume {
             attachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
         }
 
-        vkCmdClearAttachments(vk, 1, &attachment, uint32_t(rectVector.size()), rectVector.data());
+        {
+            const uint32_t n = uint32_t(rectVector.size());
+            rec([attachment, n](VkCommandBuffer cb, const uint8_t *x) {
+                VkClearRect r[16];
+                for (uint32_t done = 0; done < n; done += 16) {
+                    const uint32_t m = (n - done) < 16 ? (n - done) : 16;
+                    memcpy(r, x + done * sizeof(VkClearRect), m * sizeof(VkClearRect));
+                    vkCmdClearAttachments(cb, 1, &attachment, m, r);
+                }
+            }, rectVector.data(), n * sizeof(VkClearRect));
+        }
     }
 
     void VulkanCommandList::copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) {
@@ -4425,6 +4743,7 @@ namespace plume {
         assert(dstTexture != nullptr);
         assert(srcTexture != nullptr);
         assert(resolveMode == RenderResolveMode::AVERAGE && "Vulkan only supports AVERAGE resolve mode.");
+        endActiveRenderPass(PassBreak::Copy);  // android-port (vc12): never inside a pass (a barrier may have been hoisted)
 
         thread_local std::vector<VkImageResolve> imageResolves;
         imageResolves.clear();
@@ -4566,14 +4885,16 @@ namespace plume {
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
-        vkCmdResetQueryPool(vk, interfaceQueryPool->vk, queryFirstIndex, queryCount);
+        const VkQueryPool pool = interfaceQueryPool->vk;
+        rec([pool, queryFirstIndex, queryCount](VkCommandBuffer cb, const uint8_t *) { vkCmdResetQueryPool(cb, pool, queryFirstIndex, queryCount); });
     }
 
     void VulkanCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
-        vkCmdWriteTimestamp(vk, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, interfaceQueryPool->vk, queryIndex);
+        const VkQueryPool pool = interfaceQueryPool->vk;
+        rec([pool, queryIndex](VkCommandBuffer cb, const uint8_t *) { vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, queryIndex); });
     }
 
     void VulkanCommandList::checkActiveRenderPass() {
@@ -4658,8 +4979,39 @@ namespace plume {
             beginInfo.clearValueCount = attachmentCount < 9 ? attachmentCount : 9;
             beginInfo.pClearValues = pendingClears;
         }
-        vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
+        // android-port (tester vc12): the pass's commands are deferred from here to its end (see passDeferred), so a
+        // barrier that does not touch it can still be recorded before this begin.
+        {
+            passDeferred = BarrierHoist.load(std::memory_order_relaxed);
+            deferredOps.clear();
+            hoistedImageBarriers.clear();
+            hoistedSrcStages = 0;
+            hoistedDstStages = 0;
+            struct Clears { VkClearValue v[9]; } clears = {};
+            memcpy(clears.v, pendingClears, sizeof(clears.v));
+            const VkRenderPass rp = beginInfo.renderPass;
+            const VkFramebuffer fbVk = beginInfo.framebuffer;
+            const VkExtent2D extent = beginInfo.renderArea.extent;
+            const uint32_t clearCount = beginInfo.clearValueCount;
+            rec([rp, fbVk, extent, clearCount, clears](VkCommandBuffer cb, const uint8_t *) {
+                VkRenderPassBeginInfo info = {};
+                info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                info.renderPass = rp;
+                info.framebuffer = fbVk;
+                info.renderArea.extent = extent;
+                info.clearValueCount = clearCount;
+                info.pClearValues = clearCount != 0 ? clears.v : nullptr;
+                vkCmdBeginRenderPass(cb, &info, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
+            });
+        }
         activeRenderPass = beginInfo.renderPass;
+        // A pass over the attachments a barrier had just ended: the barrier split one pass in two (perf).
+        if ((barrierEndedFramebuffer != nullptr) && perf::On()) {
+            if ((barrierEndedFramebuffer == fb) || ((barrierEndedFramebuffer->colorAttachments == fb->colorAttachments) && (barrierEndedFramebuffer->depthAttachment == fb->depthAttachment))) {
+                perf::Add(perf::kPassResumedAfterBarrier);
+            }
+        }
+        barrierEndedFramebuffer = nullptr;
         pendingLoadKey = 0;
 
         if (perf::On()) {
@@ -4689,8 +5041,12 @@ namespace plume {
         }
 
         if (activeRenderPass != VK_NULL_HANDLE) {
+            if (passDeferred) {
+                playDeferredPass();  // android-port (vc12): hoisted barriers, then the pass from its begin
+            }
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
+            barrierEndedFramebuffer = (reason == PassBreak::Barrier) ? targetFramebuffer : nullptr;
             // android-port (tester vc10): what the pass left behind, and why it ended.
             if (const VulkanFramebuffer *fb = targetFramebuffer) {
                 for (const VulkanTexture *c : fb->colorAttachments) {
@@ -4725,7 +5081,16 @@ namespace plume {
             return;
         }
         perf::Add(perf::kDescriptorSetBinds);
-        vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
+        const VkPipelineLayout layout = activeGraphicsPipelineLayout->vk;
+        const VkDescriptorSet set = interfaceSet->vk;
+        rec([layout, setIndex, set, dynamicOffsetsCount](VkCommandBuffer cb, const uint8_t *x) {
+            uint32_t offsets[32];
+            const uint32_t n = dynamicOffsetsCount < 32 ? dynamicOffsetsCount : 32;
+            if (n != 0) {
+                memcpy(offsets, x, n * sizeof(uint32_t));
+            }
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, setIndex, 1, &set, n, offsets);
+        }, dynamicOffsets, dynamicOffsetsCount * sizeof(uint32_t));
     }
 
     void VulkanCommandList::setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
@@ -4739,7 +5104,9 @@ namespace plume {
             return;
         }
         perf::Add(perf::kDescriptorSetBinds);
-        vkCmdBindDescriptorSets(vk, bindPoint, pipelineLayout->vk, setIndex, 1, &interfaceSet->vk, 0, nullptr);
+        const VkPipelineLayout layout = pipelineLayout->vk;
+        const VkDescriptorSet set = interfaceSet->vk;
+        rec([bindPoint, layout, setIndex, set](VkCommandBuffer cb, const uint8_t *) { vkCmdBindDescriptorSets(cb, bindPoint, layout, setIndex, 1, &set, 0, nullptr); });
     }
 
     // VulkanCommandFence

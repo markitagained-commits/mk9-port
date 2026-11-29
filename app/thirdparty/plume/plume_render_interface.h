@@ -59,6 +59,7 @@ namespace plume {
     // android-port (tester vc10): learned depth/stencil STORE_OP_DONT_CARE (VulkanTexture's depth store learning).
     void SetVulkanDepthStoreSkip(bool enabled);
     void SetVulkanSameTargetMerge(bool enabled);  // android-port (tester vc11)
+    void SetVulkanBarrierHoist(bool enabled);     // android-port (tester vc12)
 
     // banjo-nx (2026-10-17): graphics pipelines created from now on get VK_EXT_pipeline_robustness with buffer and
     // image robustness disabled (vertex input as the device has it), where the device has the extension: the device

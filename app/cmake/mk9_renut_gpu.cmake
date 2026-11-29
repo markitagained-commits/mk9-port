@@ -102,6 +102,15 @@ if(ANDROID)
         endif()
         target_sources(${TARGET} PRIVATE "${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}")
         set_source_files_properties("${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+        # android-port (tester vc12): the shaders embedded in the XEX itself (the intro movies' YUV shaders and the
+        # other built-ins no game package holds), a second small cache next to the main one (xex_shader_cache.sh in
+        # the private build; weak symbols: a build without it links and has none). The main cache is not touched.
+        get_filename_component(_mk9_cache_dir "${MK9_ANDROID_RENUT_SHADER_CACHE_CPP}" DIRECTORY)
+        if(EXISTS "${_mk9_cache_dir}/shader_cache_xex.cpp")
+            target_sources(${TARGET} PRIVATE "${_mk9_cache_dir}/shader_cache_xex.cpp")
+            set_source_files_properties("${_mk9_cache_dir}/shader_cache_xex.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+            message(STATUS "android-port: XEX shader cache ${_mk9_cache_dir}/shader_cache_xex.cpp")
+        endif()
     endfunction()
 endif()
 

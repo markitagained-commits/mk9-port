@@ -270,6 +270,7 @@ bool FeedOne(PPCContext& ctx, uint8_t* base, Decoder& d) {
 
 }  // namespace
 
+static std::atomic<int> g_getoutput_logged{0};  // android-port (vc12): GetOutput perf events this movie
 extern "C" void mk9_renut_movie_open();   // renut_engine/gpu/render/textures.cpp (android-port, vc9)
 extern "C" void mk9_renut_movie_close();
 extern "C" void mk9_renut_movie_frame(uint32_t guest_va, uint32_t bytes);  // android-port (vc10), textures.cpp
@@ -339,6 +340,7 @@ REX_HOOK_RAW(sub_82D255C0) {  // Init
   REXLOG_INFO("[movie] {:08X}: {} {}x{} ({} bytes of private data) decoded by FFmpeg", table, codec->name, width, height,
               extra_n);
   mk9_renut_movie_open();  // android-port (vc9): textures.cpp re-checks every byte while a movie plays
+  g_getoutput_logged.store(0, std::memory_order_relaxed);  // android-port (vc12)
   mk9::perf::Event("movie codec %08X: %s %ux%u opened, decoded by FFmpeg", table, codec->name, width, height);
   if (Trace(n))
     REXLOG_INFO("[movie] Init({:08X} media {:08X} cb {:08X} ctx {:08X} player {:08X}) state {:08X} handle {}", table,
@@ -420,9 +422,10 @@ REX_HOOK_RAW(sub_82D25390) {  // GetOutput
   // android-port (vc10): where the player takes the frames from (perf.txt), once per buffer address, so the next
   // device log shows whether the textures the movie draw samples are this buffer (textures.cpp logs their addresses).
   {
-    static std::atomic<uint32_t> last_logged{0};
     mk9_renut_movie_frame(buffer, static_cast<uint32_t>(f.yuv.size()));
-    if (last_logged.exchange(buffer) != buffer) {
+    // android-port (vc12): the first 6 frames of each movie only (vc11 logged every frame: the player cycles through
+    // 5 buffers, so the address changed every time).
+    if (g_getoutput_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
       char line[160];
       std::snprintf(line, sizeof(line), "movie: GetOutput writes I420 %ux%u (%u bytes) to guest %08X", d->width,
                     d->height, static_cast<uint32_t>(f.yuv.size()), buffer);

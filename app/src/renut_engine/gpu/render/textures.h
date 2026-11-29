@@ -31,7 +31,8 @@ struct HostSurface;
 
 struct HostTexture {
   u32 guest_va = 0;
-  uint64_t movie_generation = 0;  // android-port (vc9): the movie (textures.cpp g_movie_generation) that last uploaded it
+  uint64_t movie_generation = 0;
+  uint64_t movie_frame_seq = 0;  // android-port (vc12): the decoder frame (g_movie_frame_seq) it was last uploaded for  // android-port (vc9): the movie (textures.cpp g_movie_generation) that last uploaded it
   u32 desc[6] = {};  // the header fetch constant bits that define the data
 
   TextureDimension dimension = TextureDimension::Tex2D;
