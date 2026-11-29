@@ -61,3 +61,20 @@ The FPS counter overlay (on by default in the tester) adds `game X ms | render Y
   <va>: <path>, base <phys>, ...` (up to 16 distinct textures a movie: which Renut path each movie texture takes).
 - GPU ms: spans with an unavailable or wrapped timestamp are dropped (no more 51598329 ms); game thread CPU ms is per
   thread (no more 118248359446 ms when Swap moves to another thread).
+
+## Tester vc11 additions
+
+- Stale logs fixed. Until vc10 the first screen's "Logs" view, after a clean exit (no `running.txt`), showed and zipped
+  the `crash_report.txt` of the last CRASH (the zip only wrote the report when no file existed), and every export
+  reused `mk9_logs.zip` (one content:// Uri a share target could cache). Now every Share / Save to Downloads: asks a
+  running game to write its pending events and samples (`nativeLogsSnapshot`), builds a fresh report, and writes a NEW
+  zip `mk9_logs_<yyyyMMdd_HHmmss>.zip` (with `export_info.txt`: each file's time and size). The Logs screen shows when
+  perf.txt / perf_samples.txt / stages.log were last written.
+- In game: long-press the FPS overlay, or hold three fingers on the top half of the screen for 1.2 s ->
+  `Downloads/mk9_logs_<date>_<time>.zip`. Going to the background (at most once a minute) and closing the game save
+  `Downloads/mk9_logs_auto_<date>_<time>.zip` (newest 3 kept).
+- perf_samples.txt is rewritten every 5 s (was 30 s); perf.txt is appended + fsynced every 5 s window as before.
+- Overlay: top centre of the cut-out safe area below Back/Start, bigger text on a dark box: FPS, frame ms avg / 1 %
+  low, game / render / GPU ms, bottleneck, render resolution -> screen size.
+- `pass breaks` line: `merged into the open pass instead` = framebuffer changes over the very same attachments that
+  continued the open render pass (cvar `mk9_pass_merge`, default on; set false in mk9.toml to compare).

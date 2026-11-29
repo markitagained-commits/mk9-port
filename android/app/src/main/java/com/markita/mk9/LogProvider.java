@@ -20,6 +20,7 @@ import java.io.FileNotFoundException;
 
 public class LogProvider extends ContentProvider {
     static final String[] FILES = { CrashReport.ZIP_NAME, "crash_report.txt" };
+    // tester vc11: plus every timestamped export zip (CrashReport.isZipName: mk9_logs_<yyyyMMdd_HHmmss>.zip, no path).
 
     static String authority(Context c) { return c.getPackageName() + ".logs"; }
 
@@ -28,6 +29,7 @@ public class LogProvider extends ContentProvider {
     /** Only the listed names, never a path: nothing else in the app's storage is reachable. */
     private File file(Uri uri) throws FileNotFoundException {
         String name = uri.getLastPathSegment();
+        if (CrashReport.isZipName(name)) return new File(CrashReport.logsDir(getContext()), name);
         for (String n : FILES) {
             if (n.equals(name)) return new File(CrashReport.logsDir(getContext()), n);
         }
@@ -47,7 +49,7 @@ public class LogProvider extends ContentProvider {
         try { f = file(uri); } catch (FileNotFoundException e) { return null; }
         String[] cols = { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE };
         MatrixCursor c = new MatrixCursor(cols);
-        String shown = f.getName().endsWith(".zip") ? "mk9_logs.zip" : "mk9_crash_report.txt";
+        String shown = f.getName().endsWith(".zip") ? f.getName() : "mk9_crash_report.txt";
         c.addRow(new Object[] { shown, f.length() });
         return c;
     }

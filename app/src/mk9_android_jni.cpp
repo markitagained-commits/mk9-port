@@ -60,6 +60,23 @@ extern "C" JNIEXPORT void JNICALL Java_com_markita_mk9_MK9Activity_nativePerfFlu
   mk9::perf::Flush("the game was closed");
 }
 
+// android-port (tester vc11): a logs export (launcher's Share / Save, the in-game LOG gesture, going to the
+// background) is about to zip the files: pending events and the samples written and fsynced now. A no-op before the
+// game ran (the profiler is not running).
+extern "C" JNIEXPORT void JNICALL Java_com_markita_mk9_CrashReport_nativeLogsSnapshot(JNIEnv* env, jclass,
+                                                                                    jstring why) {
+  const char* w = why ? env->GetStringUTFChars(why, nullptr) : nullptr;
+  mk9::perf::Snapshot(w ? w : "export");
+  if (w) env->ReleaseStringUTFChars(why, w);
+}
+
+extern std::atomic<uint32_t> g_mk9_render_size;  // renut_engine/gpu/render/surfaces.cpp
+
+// The overlay's resolution line: the game's render resolution (width << 16 | height), 0 before the first frame.
+extern "C" JNIEXPORT jint JNICALL Java_com_markita_mk9_MK9Activity_nativeRenderSize(JNIEnv*, jclass) {
+  return jint(g_mk9_render_size.load(std::memory_order_relaxed));
+}
+
 // PowerManager's thermal status and the battery temperature, every few seconds (perf.txt's cpu line).
 extern "C" JNIEXPORT void JNICALL Java_com_markita_mk9_MK9Activity_nativeSetThermal(JNIEnv*, jclass, jint status,
                                                                                      jfloat battery_c) {

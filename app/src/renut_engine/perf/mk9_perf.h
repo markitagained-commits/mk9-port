@@ -50,6 +50,9 @@ void CountMovie(uint32_t frames, uint64_t decode_ns);
 // background). Safe to call more than once.
 void Flush(const char *why);
 
+// android-port (tester vc11): pending events and the samples written now (a logs export is about to read the files).
+void Snapshot(const char *why);
+
 // Android's thermal status (PowerManager.getCurrentThermalStatus) and the battery temperature, from the Java side.
 void SetThermal(int status, float battery_c);
 

@@ -11,7 +11,18 @@ import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StyleSpan;
+import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.widget.Toast;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.BufferedReader;
@@ -139,9 +150,15 @@ public class MK9Activity extends SDLActivity {
         overlayHandler.removeCallbacks(firstFrame);
         overlayHandler.removeCallbacks(thermalFeed);
         boolean finishing = isFinishing();
+        overlayHandler.removeCallbacks(threeFingerExport);
         if (finishing) {
             // vc8: the profiler's summary and hot-spot samples before the process goes (logs/perf.txt).
             try { nativePerfFlush(); } catch (Throwable ignored) { }
+            // tester vc11: a copy of this run's logs in Downloads before the process ends (at most 6 s).
+            final Context app = getApplicationContext();
+            Thread t = new Thread(() -> CrashReport.exportToDownloads(app, "the game was closed", true), "mk9-exit-logs");
+            t.start();
+            try { t.join(6000); } catch (InterruptedException ignored) { }
             CrashReport.gameEnded(this);
         }
         super.onDestroy();
@@ -150,6 +167,72 @@ public class MK9Activity extends SDLActivity {
             // activity refuses a second SDL_main in the same process and calls System.exit in onCreate).
             android.os.Process.killProcess(android.os.Process.myPid());
         }
+    }
+
+    // ---- tester vc11: logs export from inside the game ------------------------------------------------------------
+    // Long-press the performance overlay, or hold three fingers on the top half of the screen for 1.2 s: the
+    // profiler writes its pending data, a fresh report and a new zip are made, and the zip is saved to
+    // Downloads/mk9_logs_<date>_<time>.zip. Going to the background saves Downloads/mk9_logs_auto_<date>_<time>.zip
+    // (at most once a minute, newest 3 kept), and so does closing the game (onDestroy).
+
+    private volatile boolean exporting;
+    private long lastAutoExport;
+
+    private void exportLogsNow(final String why) {
+        if (exporting) return;
+        exporting = true;
+        performHapticTick();
+        Toast.makeText(this, "Saving the current logs to Downloads...", Toast.LENGTH_SHORT).show();
+        final Context app = getApplicationContext();
+        new Thread(() -> {
+            final String m = CrashReport.exportToDownloads(app, why, false);
+            exporting = false;
+            overlayHandler.post(() -> Toast.makeText(app, m, Toast.LENGTH_LONG).show());
+        }, "mk9-game-logs").start();
+    }
+
+    private final Runnable threeFingerExport = () -> exportLogsNow("in-game 3-finger hold");
+    private boolean threeFingerArmed;
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        // Observes only: every event still goes to the game (super).
+        try {
+            int action = ev.getActionMasked();
+            if (ev.getPointerCount() == 3 && (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_MOVE)) {
+                float limit = getWindow().getDecorView().getHeight() * 0.45f;
+                boolean top = limit > 0;
+                for (int i = 0; i < 3; i++) top = top && ev.getY(i) < limit;
+                if (top && !threeFingerArmed) {
+                    threeFingerArmed = true;
+                    overlayHandler.postDelayed(threeFingerExport, 1200);
+                } else if (!top && threeFingerArmed) {
+                    threeFingerArmed = false;
+                    overlayHandler.removeCallbacks(threeFingerExport);
+                }
+            } else if (threeFingerArmed && (ev.getPointerCount() != 3 || action == MotionEvent.ACTION_CANCEL
+                    || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)) {
+                threeFingerArmed = false;
+                overlayHandler.removeCallbacks(threeFingerExport);
+            }
+        } catch (Throwable ignored) {
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (isFinishing()) return;  // onDestroy saves the exit copy
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastAutoExport < 60000) return;
+        lastAutoExport = now;
+        final Context app = getApplicationContext();
+        // After SDL's own background flush (pipeline cache save + samples, a thread of its own) has had a moment.
+        new Thread(() -> {
+            try { Thread.sleep(1500); } catch (InterruptedException ignored) { }
+            CrashReport.exportToDownloads(app, "went to the background", true);
+        }, "mk9-bg-logs").start();
     }
 
     // ---- Performance overlay (settings screen): game FPS, the app's resident memory, the phone's temperature ----
@@ -164,21 +247,34 @@ public class MK9Activity extends SDLActivity {
     private static native float[] nativePerfStats();
     private static native void nativePerfFlush();
     private static native void nativeSetThermal(int status, float batteryC);
+    /** tester vc11: the game's render resolution, width << 16 | height (0 before the first frame). */
+    private static native int nativeRenderSize();
 
     private final Handler overlayHandler = new Handler(Looper.getMainLooper());
     private TextView overlay;
 
+    // tester vc11: top centre of the safe area (clear of the camera cut-out), below the touch pad's Back / Start
+    // buttons (top centre, ~0.10 of the height at pad scale 1), bigger text (sp: follows the screen density and the
+    // font size setting), white on a dark box. Long-press it to save the logs.
     private void startPerformanceOverlay() {
         overlay = new TextView(this);
-        overlay.setTextColor(Color.rgb(255, 240, 160));
-        overlay.setShadowLayer(3f, 1f, 1f, Color.BLACK);
-        overlay.setTextSize(12);
-        overlay.setPadding(16, 8, 16, 8);
-        overlay.setBackgroundColor(Color.argb(90, 0, 0, 0));
+        overlay.setTextColor(Color.WHITE);
+        overlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        overlay.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        overlay.setGravity(Gravity.CENTER_HORIZONTAL);
+        overlay.setIncludeFontPadding(false);
+        float dp = getResources().getDisplayMetrics().density;
+        overlay.setPadding(Math.round(10 * dp), Math.round(5 * dp), Math.round(10 * dp), Math.round(5 * dp));
+        GradientDrawable box = new GradientDrawable();
+        box.setColor(Color.argb(200, 0, 0, 0));
+        box.setCornerRadius(8 * dp);
+        box.setStroke(Math.max(1, Math.round(dp)), Color.argb(160, 255, 255, 255));
+        overlay.setBackground(box);
         overlay.setFocusable(false);
-        overlay.setClickable(false);
+        overlay.setOnLongClickListener(v -> { exportLogsNow("in-game overlay long-press"); return true; });
         addContentView(overlay, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        placeOverlay();
         overlayHandler.post(new Runnable() {
             @Override public void run() {
                 updateOverlay();
@@ -187,17 +283,49 @@ public class MK9Activity extends SDLActivity {
         });
     }
 
-    private void updateOverlay() {
-        StringBuilder sb = new StringBuilder();
-        try {
-            sb.append(String.format(Locale.ROOT, "%.0f fps", nativeGameFps()));
-        } catch (UnsatisfiedLinkError e) {
-            sb.append("-- fps");
+    private int overlayW = -1, overlayH = -1, overlayL = -1, overlayR = -1, overlayT = -1;
+
+    /** Margins from the display cut-out's safe insets and the window size (re-checked every update). */
+    private void placeOverlay() {
+        if (overlay == null) return;
+        View decor = getWindow().getDecorView();
+        int w = decor.getWidth(), h = decor.getHeight();
+        int l = 0, r = 0, t = 0;
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowInsets in = decor.getRootWindowInsets();
+            DisplayCutout cut = in != null ? in.getDisplayCutout() : null;
+            if (cut != null) {
+                l = cut.getSafeInsetLeft();
+                r = cut.getSafeInsetRight();
+                t = cut.getSafeInsetTop();
+            }
         }
+        if (w == overlayW && h == overlayH && l == overlayL && r == overlayR && t == overlayT) return;
+        overlayW = w; overlayH = h; overlayL = l; overlayR = r; overlayT = t;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) overlay.getLayoutParams();
+        if (lp == null) return;
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.leftMargin = l;   // centred inside the safe area: the 100 px left cut-out never covers it
+        lp.rightMargin = r;
+        lp.topMargin = t + Math.round(Math.max(h, 0) * 0.135f);  // below Back / Start
+        overlay.setLayoutParams(lp);
+    }
+
+    private void updateOverlay() {
+        placeOverlay();
+        float fps = -1;
+        try { fps = nativeGameFps(); } catch (UnsatisfiedLinkError ignored) { }
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        int start = sb.length();
+        sb.append(fps >= 0 ? String.format(Locale.ROOT, "%.0f FPS", fps) : "-- FPS");
+        sb.setSpan(new RelativeSizeSpan(1.5f), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new ForegroundColorSpan(fps >= 58 ? Color.rgb(120, 255, 120) : fps >= 45 ? Color.rgb(255, 220, 80)
+                : Color.rgb(255, 100, 90)), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         try {
             float[] st = nativeFrameStats();
             if (st != null && st.length == 3 && st[0] > 0) {
-                sb.append(String.format(Locale.ROOT, "  %.1f ms  1%% low %.0f  >36ms %d", st[0], st[1], (int) st[2]));
+                sb.append(String.format(Locale.ROOT, "\nframe %.1f ms avg | 1%% low %.0f fps", st[0], st[1]));
+                if (st[2] > 0) sb.append(String.format(Locale.ROOT, " | >36ms %d", (int) st[2]));
             }
         } catch (UnsatisfiedLinkError ignored) {
         }
@@ -206,32 +334,52 @@ public class MK9Activity extends SDLActivity {
             if (p != null && p.length == 6 && p[5] > 0 && p[0] > 0) {
                 // Which of the three is the limit: the largest against the 16.7 ms budget.
                 String limit;
+                int color;
                 float gpu = p[4];
-                if (p[1] <= 17.7f) limit = "on pace";
-                else if (gpu >= 0 && gpu >= p[2] && gpu >= p[3]) limit = "GPU-bound";
-                else if (p[3] >= p[2]) limit = "RENDER-bound";
-                else limit = "GAME-bound";
-                sb.append(String.format(Locale.ROOT, "\ngame %.1f ms | render %.1f ms | GPU %s | %s", p[2], p[3],
-                        gpu >= 0 ? String.format(Locale.ROOT, "%.1f ms", gpu) : "n/a", limit));
+                if (p[1] <= 17.7f) { limit = "ON PACE (60)"; color = Color.rgb(120, 255, 120); }
+                else if (gpu >= 0 && gpu >= p[2] && gpu >= p[3]) { limit = "GPU-BOUND"; color = Color.rgb(255, 140, 90); }
+                else if (p[3] >= p[2]) { limit = "RENDER-THREAD-BOUND"; color = Color.rgb(255, 200, 80); }
+                else { limit = "GAME-THREAD-BOUND"; color = Color.rgb(255, 200, 80); }
+                sb.append(String.format(Locale.ROOT, "\ngame %.1f | render %.1f | GPU %s ms", p[2], p[3],
+                        gpu >= 0 ? String.format(Locale.ROOT, "%.1f", gpu) : "n/a"));
+                sb.append('\n');
+                start = sb.length();
+                sb.append(limit);
+                sb.setSpan(new ForegroundColorSpan(color), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         } catch (UnsatisfiedLinkError ignored) {
         }
+        StringBuilder last = new StringBuilder();
+        try {
+            int rs = nativeRenderSize();
+            if (rs != 0) last.append(String.format(Locale.ROOT, "%dx%d", (rs >>> 16) & 0xffff, rs & 0xffff));
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+        if (overlayW > 0 && overlayH > 0) {
+            last.append(last.length() > 0 ? " -> " : "").append(overlayW).append('x').append(overlayH);
+        }
         long rssKb = residentKb();
-        if (rssKb > 0) sb.append(String.format(Locale.ROOT, "  RAM %d MB", rssKb / 1024));
+        if (rssKb > 0) last.append(String.format(Locale.ROOT, " | RAM %d MB", rssKb / 1024));
         Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (battery != null) {
             int t = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
-            if (t != Integer.MIN_VALUE) sb.append(String.format(Locale.ROOT, "  %.1f\u00B0C", t / 10f));
+            if (t != Integer.MIN_VALUE) last.append(String.format(Locale.ROOT, " | %.1f\u00B0C", t / 10f));
         }
         if (Build.VERSION.SDK_INT >= 29) {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
                 int st = pm.getCurrentThermalStatus();
                 if (st >= PowerManager.THERMAL_STATUS_MODERATE) {
-                    sb.append(st >= PowerManager.THERMAL_STATUS_SEVERE ? "  THROTTLING" : "  warm");
+                    last.append(st >= PowerManager.THERMAL_STATUS_SEVERE ? " | THROTTLING" : " | warm");
                 }
             }
         }
+        if (last.length() > 0) sb.append('\n').append(last);
+        start = sb.length();
+        sb.append(exporting ? "\nsaving logs..." : "\nhold here: save logs");
+        sb.setSpan(new RelativeSizeSpan(0.8f), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new ForegroundColorSpan(Color.rgb(180, 180, 180)), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new StyleSpan(Typeface.BOLD), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         overlay.setText(sb);
     }
 

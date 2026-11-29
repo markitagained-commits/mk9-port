@@ -487,6 +487,9 @@ REXCVAR_DEFINE_BOOL(mk9_depth_store_skip, true, "MK9/Renderer",
                     "android-port (tester vc10): a depth/stencil target whose stored contents were overwritten unread "
                     "120 times in a row ends its passes with STORE_OP_DONT_CARE (Mali tile bandwidth); the first use "
                     "that reads them turns it off for that target for good (counted in perf.txt)");
+REXCVAR_DEFINE_BOOL(mk9_pass_merge, true, "MK9/Renderer",
+                    "android-port (tester vc11): a framebuffer over the very same attachments as the open render pass "
+                    "continues that pass instead of storing every tile and loading it back (Mali tile bandwidth)");
 REXCVAR_DEFINE_BOOL(banjo_renut_precise_barriers, true, "Banjo/Enhancements",
                     "Renut's renderer (Vulkan): plume's barriers take their access masks from the layouts and the "
                     "declared accesses instead of MEMORY_READ | MEMORY_WRITE on both sides, which NVK turns into "
@@ -1484,6 +1487,7 @@ void BeforeDeviceCreated() {
   g_precise_barriers_on = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_renut_precise_barriers));
   plume::SetVulkanPreciseBarriers(g_precise_barriers_on);
   plume::SetVulkanDepthStoreSkip(REXCVAR_GET(mk9_depth_store_skip));  // android-port (vc10)
+  plume::SetVulkanSameTargetMerge(REXCVAR_GET(mk9_pass_merge));          // android-port (vc11)
   // banjo_gpu_robustness_off (package 27, from banjo-nx's renderer): Renut's pipelines without buffer and image
   // robustness, so NVK drops its two descriptor index clamps from every texture handle. Renut's indices are in range by
   // construction: bindless slots below the 8,192 of the table (unused ones point at the null texture), constant

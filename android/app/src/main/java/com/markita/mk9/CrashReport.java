@@ -244,11 +244,16 @@ final class CrashReport {
     }
 
     /** Builds the report (full text is written to logs/crash_report.txt), consumes the marker, returns the text. */
-    static String build(Context c) {
+    static String build(Context c) { return build(c, true); }
+
+    /** tester vc11: consumeMarker false = a logs view / export while the game may still be running (or ran and exited
+     *  cleanly): a fresh report from the live files that leaves running.txt alone. */
+    static String build(Context c, boolean consumeMarker) {
         File logs = logsDir(c);
         StringBuilder sb = new StringBuilder(256 * 1024);
         sb.append(summary(c)).append("\n\n");
         sb.append("=== MK9 crash report ").append(now()).append(" ===\n");
+        sb.append("live files: ").append(liveStatus(c).replace("\n", " | ")).append('\n');
         sb.append("last stage: ").append(readTail(new File(logs, "stage.txt"), 1024).trim()).append('\n');
         sb.append("\n=== stages (logs/stages.log) ===\n").append(orNone(readTail(new File(logs, "stages.log"), 8192)));
         sb.append("\n=== guard tombstone (logs/tombstone_guard.txt) ===\n").append(orNone(readHead(new File(logs, "tombstone_guard.txt"), 64 * 1024)));
@@ -276,6 +281,7 @@ final class CrashReport {
         sb.append(orNone(finalLogcat(logs, readTail(marker(c), 512))));
         String text = sb.toString();
         writeText(reportFile(c), text, false);
+        if (!consumeMarker) return text;
         File m = marker(c);
         File seen = new File(logs, "running.reported.txt");
         seen.delete();
@@ -463,9 +469,26 @@ final class CrashReport {
 
     /** Upper bound for any text that goes through a binder transaction (EXTRA_TEXT, clipboard summary). */
     static final int SHARE_TEXT_MAX = 4000;
-    static final String ZIP_NAME = "mk9_logs.zip";
+    static final String ZIP_NAME = "mk9_logs.zip";  // pre-vc11 name (deleted on the next export)
+    static final String ZIP_PREFIX = "mk9_logs_";
 
-    static File zipFile(Context c) { return new File(logsDir(c), ZIP_NAME); }
+    // ---------------------------------------------------------------------------------------------------------------
+    // tester vc11: stale logs. Up to vc10 the "Logs" screen, after a clean exit (no running.txt), showed and zipped
+    // the crash_report.txt written by the LAST CRASH (buildZip only wrote the report when the file did not exist), and
+    // every export reused one name (mk9_logs.zip, same content:// Uri, so a share target could also hand on a copy it
+    // had cached). Now every export: asks the running game (if any) to write its pending events and samples, builds a
+    // fresh report from the live files, writes a NEW zip with a timestamped name, and the screen shows when perf.txt
+    // was last written. Exports from inside the game and an automatic copy on background / exit go to Downloads.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** The game's profiler writes its pending events and samples now (mk9_android_jni.cpp). Only resolvable in a
+     *  process where libmain.so was loaded (the tester's single process after Play; the game process). */
+    private static native void nativeLogsSnapshot(String why);
+
+    static void snapshotNative(String why) {
+        try { nativeLogsSnapshot(why); } catch (Throwable ignored) { }  // libmain.so not loaded here: nothing to flush
+    }
+
 
     /** The first lines of the report (summary, stage, stages), never more than SHARE_TEXT_MAX chars. */
     static String shortSummary(String report) {
@@ -473,16 +496,43 @@ final class CrashReport {
         String s = report.length() > SHARE_TEXT_MAX - 200 ? report.substring(0, SHARE_TEXT_MAX - 200) : report;
         int cut = s.lastIndexOf('\n');
         if (report.length() > s.length() && cut > 0) s = s.substring(0, cut + 1);
-        return s + (report.length() > s.length() ? "\n[... the full report and all logs are in the attached " + ZIP_NAME + "]\n" : "");
+        return s + (report.length() > s.length() ? "\n[... the full report and all logs are in the attached zip]\n" : "");
     }
 
-    /** Writes logs/mk9_logs.zip: the report, stage.txt, stages.log, tombstone_guard.txt, crash.txt, the logcat
-     *  captures and the newest game log (whatever of these exists). */
+    static String stamp() { return new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date()); }
+
+    /** One line per live log file: when it was last written, how long ago, its size. */
+    static String liveStatus(Context c) {
+        File logs = logsDir(c);
+        StringBuilder sb = new StringBuilder();
+        long now = System.currentTimeMillis();
+        SimpleDateFormat f = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
+        for (String n : new String[] { "perf.txt", "perf_samples.txt", "stages.log" }) {
+            File x = new File(logs, n);
+            if (sb.length() > 0) sb.append('\n');
+            if (!x.isFile()) { sb.append(n).append(": none yet"); continue; }
+            long age = Math.max(0, (now - x.lastModified()) / 1000);
+            sb.append(n).append(": written ").append(f.format(new Date(x.lastModified()))).append(" (")
+              .append(age < 120 ? age + " s" : age < 7200 ? (age / 60) + " min" : (age / 3600) + " h").append(" ago), ")
+              .append(x.length() / 1024).append(" KB");
+        }
+        return sb.toString();
+    }
+
+    static boolean isZipName(String n) {
+        return n != null && n.startsWith("mk9_logs") && n.endsWith(".zip") && n.matches("[a-z0-9_]+\\.zip");
+    }
+
+    /** The newest zip buildZip wrote (LogProvider serves only that kind of name). */
+    static File zipFile(Context c, String name) { return new File(logsDir(c), name); }
+
+    /** A NEW zip, logs/mk9_logs_<yyyyMMdd_HHmmss>.zip, from the files as they are now: the report given (always the
+     *  fresh one, written as crash_report.txt), export_info.txt (every file's time and size), stage.txt, stages.log,
+     *  tombstone_guard.txt, crash.txt, the logcat captures, perf*.txt and the newest game log. Older zips go. */
     static synchronized File buildZip(Context c, String report) throws IOException {
         File logs = logsDir(c);
-        if (report != null && !report.isEmpty() && !reportFile(c).isFile()) writeText(reportFile(c), report, false);
         List<File> files = new ArrayList<>();
-        for (String n : new String[] { "crash_report.txt", "stage.txt", "stages.log", "tombstone_guard.txt", "crash.txt",
+        for (String n : new String[] { "stage.txt", "stages.log", "tombstone_guard.txt", "crash.txt",
                 "logcat.txt", "logcat.final.txt", "logcat.txt.1", "logcat.txt.2", "logcat.txt.3", "logcat.prev.txt", "running.txt",
                 "running.reported.txt", "perf.txt", "perf_samples.txt", "perf.prev.txt", "perf_samples.prev.txt" }) {
             File f = new File(logs, n);
@@ -490,12 +540,25 @@ final class CrashReport {
         }
         File gameLog = newestGameLog(logs);
         if (gameLog != null && !files.contains(gameLog)) files.add(gameLog);
-        File tmp = new File(logs, ZIP_NAME + ".tmp");
+        String name = ZIP_PREFIX + stamp() + ".zip";
+        File out = new File(logs, name);
+        for (int i = 2; out.exists(); i++) out = new File(logs, ZIP_PREFIX + stamp() + "_" + i + ".zip");
+        StringBuilder info = new StringBuilder();
+        info.append("MK9 logs export ").append(now()).append('\n').append(liveStatus(c)).append("\n\nfiles:\n");
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
+        for (File x : files) info.append(x.getName()).append('\t').append(x.length()).append(" B\t").append(f.format(new Date(x.lastModified()))).append('\n');
+        File tmp = new File(logs, out.getName() + ".tmp");
         byte[] buf = new byte[65536];
-        try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(tmp))) {
-            for (File f : files) {
-                z.putNextEntry(new ZipEntry(f.getName()));
-                try (InputStream in = new FileInputStream(f)) {
+        try (FileOutputStream fo = new FileOutputStream(tmp); ZipOutputStream z = new ZipOutputStream(fo)) {
+            z.putNextEntry(new ZipEntry("export_info.txt"));
+            z.write(info.toString().getBytes(StandardCharsets.UTF_8));
+            z.closeEntry();
+            z.putNextEntry(new ZipEntry("crash_report.txt"));
+            z.write((report != null && !report.isEmpty() ? report : "(no report)\n").getBytes(StandardCharsets.UTF_8));
+            z.closeEntry();
+            for (File x : files) {
+                z.putNextEntry(new ZipEntry(x.getName()));
+                try (InputStream in = new FileInputStream(x)) {
                     int n;
                     while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
                 } catch (IOException e) {
@@ -503,43 +566,61 @@ final class CrashReport {
                 }
                 z.closeEntry();
             }
+            z.finish();
+            fo.getFD().sync();
         }
-        File out = zipFile(c);
-        out.delete();
         if (!tmp.renameTo(out)) throw new IOException("rename " + tmp + " failed");
+        File[] old = logs.listFiles();
+        if (old != null) {
+            for (File x : old) {
+                String n = x.getName();
+                if (!x.equals(out) && (n.startsWith("mk9_logs") && (n.endsWith(".zip") || n.endsWith(".zip.tmp")))) x.delete();
+            }
+        }
         return out;
     }
 
-    static String stampedZipName() {
-        return "mk9_logs_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date()) + ".zip";
+    /** Snapshot + fresh report + new zip (background thread only: the report runs logcat). */
+    static File exportZip(Context c, String why) throws IOException {
+        snapshotNative(why);
+        String report = build(c, false);
+        return buildZip(c, report);
     }
 
-    /** Share: zip on a background thread, then ACTION_SEND with the zip as a content:// stream and only a short
-     *  summary as text. Every failure ends in a toast, never in a crash. */
-    static void share(final Activity a, final String report) {
+    /** Share: snapshot, fresh report and a new zip on a background thread, then ACTION_SEND with the zip as a
+     *  content:// stream and only a short summary as text. Every failure ends in a toast, never in a crash. The
+     *  report argument is ignored for the zip (a fresh one is built); kept for the callers. */
+    static void share(final Activity a, final String ignoredReport) {
         final Handler ui = new Handler(Looper.getMainLooper());
+        toast(a, "Collecting the current logs...");
         new Thread(() -> {
             File zip = null;
             Throwable err = null;
-            try { zip = buildZip(a, report); } catch (Throwable t) { err = t; }
+            String report = "";
+            try {
+                snapshotNative("share");
+                report = build(a, false);
+                zip = buildZip(a, report);
+            } catch (Throwable t) { err = t; }
             final File fz = zip;
             final Throwable fe = err;
+            final String fr = report;
             ui.post(() -> {
                 try {
                     Intent send = new Intent(Intent.ACTION_SEND);
-                    send.putExtra(Intent.EXTRA_SUBJECT, "MK9 crash report");
-                    send.putExtra(Intent.EXTRA_TEXT, shortSummary(report));
+                    send.putExtra(Intent.EXTRA_SUBJECT, "MK9 logs " + (fz != null ? fz.getName() : ""));
+                    send.putExtra(Intent.EXTRA_TEXT, shortSummary(fr));
                     if (fz != null) {
-                        Uri uri = LogProvider.uri(a, ZIP_NAME);
+                        Uri uri = LogProvider.uri(a, fz.getName());
                         send.setType("application/zip");
                         send.putExtra(Intent.EXTRA_STREAM, uri);
-                        send.setClipData(ClipData.newUri(a.getContentResolver(), ZIP_NAME, uri));
+                        send.setClipData(ClipData.newUri(a.getContentResolver(), fz.getName(), uri));
                         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     } else {
                         send.setType("text/plain");
                         toast(a, "Could not zip the logs (" + fe + "); sharing the summary only");
                     }
-                    Intent chooser = Intent.createChooser(send, "Share the crash report");
+                    Intent chooser = Intent.createChooser(send, "Share " + (fz != null ? fz.getName() : "the logs"));
                     chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     a.startActivity(chooser);
                 } catch (Throwable t) {
@@ -549,39 +630,71 @@ final class CrashReport {
         }, "mk9-share").start();
     }
 
-    /** Save to Downloads: the zip through MediaStore (API 29+, no permission), on a background thread. */
-    static void saveToDownloads(final Activity a, final String report) {
-        final Handler ui = new Handler(Looper.getMainLooper());
-        new Thread(() -> {
-            String msg;
-            try {
-                File zip = buildZip(a, report);
-                String name = stampedZipName();
-                ContentResolver cr = a.getContentResolver();
-                ContentValues v = new ContentValues();
-                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
-                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                Uri item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                if (item == null) throw new IOException("MediaStore insert returned null");
-                try (java.io.OutputStream out = cr.openOutputStream(item); InputStream in = new FileInputStream(zip)) {
-                    if (out == null) throw new IOException("no output stream for " + item);
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                } catch (Throwable t) {
-                    try { cr.delete(item, null, null); } catch (Throwable ignored) { }
-                    throw t;
+    /** Copies a zip into Downloads through MediaStore (API 29+, no permission). Returns the Downloads name. */
+    static String copyToDownloads(Context c, File zip, String name) throws IOException {
+        ContentResolver cr = c.getContentResolver();
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (item == null) throw new IOException("MediaStore insert returned null");
+        try (java.io.OutputStream out = cr.openOutputStream(item); InputStream in = new FileInputStream(zip)) {
+            if (out == null) throw new IOException("no output stream for " + item);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        } catch (IOException | RuntimeException t) {
+            try { cr.delete(item, null, null); } catch (Throwable ignored) { }
+            throw t;
+        }
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        cr.update(item, done, null, null);
+        return name;
+    }
+
+    /** The automatic copies (mk9_logs_auto_*.zip) this app put in Downloads: only the newest 'keep' stay. */
+    static void pruneAutoCopies(Context c, int keep) {
+        try {
+            ContentResolver cr = c.getContentResolver();
+            try (android.database.Cursor q = cr.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME },
+                    MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?", new String[] { "mk9_logs_auto_%" },
+                    MediaStore.MediaColumns.DISPLAY_NAME + " DESC")) {
+                if (q == null) return;
+                int i = 0;
+                while (q.moveToNext()) {
+                    if (i++ < keep) continue;
+                    Uri u = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, q.getLong(0));
+                    try { cr.delete(u, null, null); } catch (Throwable ignored) { }
                 }
-                ContentValues done = new ContentValues();
-                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                cr.update(item, done, null, null);
-                msg = "Saved to Downloads/" + name + " (" + (zip.length() / 1024) + " KB)";
-            } catch (Throwable t) {
-                msg = "Save failed: " + t;
             }
-            final String m = msg;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Snapshot, fresh report, new zip, copy to Downloads (synchronous: call off the UI thread). auto = the copy made
+     *  on background / exit (mk9_logs_auto_<time>.zip, newest 3 kept). Returns the message for a toast. */
+    static synchronized String exportToDownloads(Context c, String why, boolean auto) {
+        try {
+            File zip = exportZip(c, why);
+            String name = (auto ? "mk9_logs_auto_" : ZIP_PREFIX) + zip.getName().substring(ZIP_PREFIX.length());
+            copyToDownloads(c, zip, name);
+            if (auto) pruneAutoCopies(c, 3);
+            return "Saved to Downloads/" + name + " (" + (zip.length() / 1024) + " KB)";
+        } catch (Throwable t) {
+            return "Save failed: " + t;
+        }
+    }
+
+    /** Save to Downloads button: a fresh export through MediaStore, on a background thread. */
+    static void saveToDownloads(final Activity a, final String ignoredReport) {
+        final Handler ui = new Handler(Looper.getMainLooper());
+        toast(a, "Collecting the current logs...");
+        new Thread(() -> {
+            final String m = exportToDownloads(a, "save to downloads", false);
             ui.post(() -> toast(a, m));
         }, "mk9-save").start();
     }

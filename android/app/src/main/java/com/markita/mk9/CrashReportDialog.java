@@ -42,6 +42,13 @@ final class CrashReportDialog {
         summary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         summary.setTextIsSelectable(true);
         col.addView(summary);
+        // tester vc11: when the profiler last wrote, so it is plain whether the zip will hold the current run.
+        TextView live = new TextView(a);
+        live.setTextColor(Color.rgb(150, 230, 150));
+        live.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        live.setTypeface(Typeface.MONOSPACE);
+        live.setText(CrashReport.liveStatus(a) + "\nShare / Save always build a NEW zip (mk9_logs_<date>_<time>.zip) from these files.");
+        col.addView(live);
         LinearLayout row = new LinearLayout(a);
         final String[] report = { "" };
         row.addView(button(a, "Copy", () -> copy(a, report[0])));
@@ -64,14 +71,17 @@ final class CrashReportDialog {
         new Thread(() -> {
             String r;
             try {
-                r = viewOnly && !CrashReport.marker(a).isFile() && CrashReport.reportFile(a).isFile()
-                        ? CrashReport.readHead(CrashReport.reportFile(a), 2 << 20) : CrashReport.build(a);
+                // tester vc11: the logs view always builds a fresh report from the live files (vc10 showed the
+                // crash_report.txt of the last crash after every clean exit) and never consumes the running marker.
+                if (viewOnly) CrashReport.snapshotNative("logs view");
+                r = viewOnly ? CrashReport.build(a, false) : CrashReport.build(a);
             } catch (Throwable t) {
                 r = "Report failed: " + t;
             }
             final String fr = r;
             report[0] = fr;
             ui.post(() -> {
+                live.setText(CrashReport.liveStatus(a) + "\nShare / Save always build a NEW zip (mk9_logs_<date>_<time>.zip) from these files.");
                 summary.setText(fr.split("\n", 2)[0]);
                 text.setText(fr.length() > 120000 ? fr.substring(0, 120000) + "\n[... more in Copy / Share]" : fr);
             });

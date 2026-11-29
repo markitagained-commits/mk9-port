@@ -488,13 +488,13 @@ void WriteWindow(double seconds) {
            c[pp::kDescriptorSetBindsSkipped] / rf);
   // android-port (tester vc10): why each pass ended, and the loads / stores the tracking removed.
   o += Fmt("  pass breaks  : %.1f a frame = other framebuffer %.1f, barrier %.1f, copy/resolve %.1f, clear-only %.1f, "
-           "other %.1f (of the framebuffer ones, same attachments %.1f); loads skipped (contents undefined) %.1f, depth "
+           "other %.1f (of the framebuffer ones, same attachments %.1f; merged into the open pass instead %.1f); loads skipped (contents undefined) %.1f, depth "
            "stores dropped %.1f a frame, depth store mispredicts %llu (window)\n",
            (c[pp::kPassBreakFramebuffer] + c[pp::kPassBreakBarrier] + c[pp::kPassBreakCopy] + c[pp::kPassBreakClearOnly] +
             c[pp::kPassBreakOther]) / rf,
            c[pp::kPassBreakFramebuffer] / rf, c[pp::kPassBreakBarrier] / rf, c[pp::kPassBreakCopy] / rf,
            c[pp::kPassBreakClearOnly] / rf, c[pp::kPassBreakOther] / rf, c[pp::kPassBreakSameTargets] / rf,
-           c[pp::kLoadsSkippedInvalid] / rf, c[pp::kStoresSkippedDepth] / rf,
+           c[pp::kPassBreaksMerged] / rf, c[pp::kLoadsSkippedInvalid] / rf, c[pp::kStoresSkippedDepth] / rf,
            (unsigned long long)c[pp::kDepthStoreMispredicts]);
   o += Fmt("  decode pool  : %llu BC decode slices on worker threads, deepest queue %llu (window)\n",
            (unsigned long long)c[pp::kDecodeJobs], (unsigned long long)c[pp::kDecodeQueueMax]);
@@ -696,7 +696,9 @@ void Writer() {
       window_start = now;
       WriteWindow(seconds);
     }
-    if (ticks % 30 == 0) WriteSamples("every 30 s");
+    // android-port (tester vc11): the samples every 5 s window too (was 30 s), so a zip taken at any moment, or a run
+    // swiped away, has current data. perf.txt itself is appended, flushed and fsynced every window (AppendText).
+    if (ticks % 5 == 0) WriteSamples("every 5 s");
   }
 }
 
@@ -913,6 +915,16 @@ void Flush(const char *why) {
   // The summary once per run (the activity finishing); a trip to the background only refreshes the samples.
   const bool final_one = std::strcmp(why, "went to the background") != 0;
   if (final_one && !S().flushed_final.exchange(true)) WriteSummary(why);
+}
+
+// android-port (tester vc11): the logs are being exported (Share / Save / in-game LOG / going to the background):
+// pending events and the samples written and fsynced now, and the moment noted in perf.txt.
+void Snapshot(const char *why) {
+  if (!Running()) return;
+  Event("logs exported (%s), %.1f s into the run", why,
+        std::chrono::duration<double>(Clock::now() - S().start).count());
+  FlushEvents();
+  WriteSamples(why);
 }
 
 void CountMovie(uint32_t frames, uint64_t decode_ns) {

@@ -78,6 +78,13 @@ namespace plume {
     static std::atomic<bool> DepthStoreSkip{ false };
     static constexpr uint16_t kDepthStoreEvidence = 120;
 
+    // android-port (tester vc11): a framebuffer object over the very same attachments as the open pass continues it.
+    static std::atomic<bool> SameTargetMerge{ true };
+
+    void SetVulkanSameTargetMerge(bool enabled) {
+        SameTargetMerge.store(enabled, std::memory_order_relaxed);
+    }
+
     void SetVulkanDepthStoreSkip(bool enabled) {
         DepthStoreSkip.store(enabled, std::memory_order_relaxed);
     }
@@ -4073,6 +4080,27 @@ namespace plume {
         if ((activeRenderPass != VK_NULL_HANDLE) && (framebuffer != nullptr) && (targetFramebuffer != nullptr)) {
             const VulkanFramebuffer *next = static_cast<const VulkanFramebuffer *>(framebuffer);
             if ((next->colorAttachments == targetFramebuffer->colorAttachments) && (next->depthAttachment == targetFramebuffer->depthAttachment)) {
+                // android-port (tester vc11): merge. Same images (so the same formats, samples and render area: the
+                // open VkRenderPass is compatible with the next framebuffer's and every pipeline bound under it), the
+                // same depth read-only layout, nothing recorded in between that needs the pass ended (barriers and
+                // copies end it themselves), and no attachment waiting on a discard (its CLEAR would have to come
+                // at a pass begin). Ending and beginning again would only store every tile and load it back.
+                bool discarded = false;
+                for (const VulkanTexture *c : next->colorAttachments) {
+                    discarded = discarded || c->contentsDiscarded;
+                }
+                if (next->hasDepth && (next->depthAttachment != nullptr)) {
+                    discarded = discarded || next->depthAttachment->contentsDiscarded;
+                }
+                if (SameTargetMerge.load(std::memory_order_relaxed) && !discarded &&
+                    (next->hasDepth == targetFramebuffer->hasDepth) &&
+                    (next->depthAttachmentReadOnly == targetFramebuffer->depthAttachmentReadOnly) &&
+                    (next->depthHasStencil == targetFramebuffer->depthHasStencil) &&
+                    (next->width == targetFramebuffer->width) && (next->height == targetFramebuffer->height)) {
+                    targetFramebuffer = next;
+                    perf::Add(perf::kPassBreaksMerged);
+                    return;
+                }
                 perf::Add(perf::kPassBreakSameTargets);
             }
         }

@@ -79,7 +79,7 @@ public class CrashReportActivity extends Activity {
         new Thread(() -> {
             String r;
             try {
-                r = viewOnly ? CrashReport.readTail(CrashReport.reportFile(this), 4 << 20) : CrashReport.build(this);
+                r = viewOnly ? CrashReport.build(this, false) : CrashReport.build(this);  // vc11: always fresh
             } catch (Throwable t) {
                 r = "Building the report failed: " + t;
             }

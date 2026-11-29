@@ -4,6 +4,8 @@
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +39,9 @@ REXCVAR_DEFINE_INT32(sa2_renut_msaa, 0, "SA2/Renderer",
                      "and memory (8x: about 30 MB more for each 1280x720 target). Read at start")
     .range(0, 8)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// android-port (tester vc11): render resolution (width << 16 | height) for the performance overlay (mk9_android_jni.cpp).
+std::atomic<uint32_t> g_mk9_render_size{0};
 
 namespace renut::gpu {
 
@@ -290,6 +295,9 @@ void LatchResolutionScaleLocked() {
   if (!g_resolution_latched || scale != g_resolution_scale) {
     RGPU_INFO("Render resolution {}x{} ({:.3g}x)", scale.Size(GuestScreenWidth()), scale.Size(720),
               scale.Factor());
+    // android-port (tester vc11): the performance overlay's resolution line (mk9_android_jni.cpp).
+    g_mk9_render_size.store((uint32_t(scale.Size(GuestScreenWidth())) << 16) | uint32_t(scale.Size(720)),
+                            std::memory_order_relaxed);
     g_resolution_scale = scale;
     ++g_surface_epoch;
     g_resolution_latched = true;

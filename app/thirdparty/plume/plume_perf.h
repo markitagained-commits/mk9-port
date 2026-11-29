@@ -71,6 +71,8 @@ enum Counter : uint32_t {
   kPassBreakSameTargets,  // of the framebuffer breaks, the new framebuffer had the very same attachments
   kPrebuildQueued,        // listed pipelines queued for the prebuild workers (their shaders made)
   kPrebuildBuilt,         //   built by a worker
+  // android-port (tester vc11)
+  kPassBreaksMerged,      // framebuffer changes over the very same attachments that continued the open pass
   kCounterCount
 };
 
