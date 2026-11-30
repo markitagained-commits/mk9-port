@@ -1,0 +1,210 @@
+# Codemagic translation of .github/workflows/ios.yml (unsigned iPhone IPA, arm64, iOS 15+), for when GitHub Actions
+# minutes are unavailable. Manual builds only (no triggering section = no automatic builds). The private inputs come
+# from the release "ios-inputs" of the private build repository; nothing game-derived is in git or in this file.
+#
+# Codemagic setup: environment variable group "mk9" with the secure variable GH_TOKEN (a GitHub token that can read
+# releases of the private build repository; contents:write too if PUBLISH=true). Optional overrides when starting
+# a build: MK9_BUILD_NUMBER (CFBundleVersion), PUBLISH (true/false).
+workflows:
+  ios-ipa:
+    name: MK9 iOS IPA (unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      groups:
+        - mk9
+      xcode: 26.3          # the Xcode / iPhoneOS SDK that built r5/r6 on GitHub (Xcode 26.3, iPhoneOS 26.2 SDK)
+      vars:
+        PRIV_REPO: markitagained-commits/New
+        MK9_BUILD_NUMBER: "8"
+        PUBLISH: "true"
+        XENIOS_BRANCH: xenios
+        CCACHE_MAXSIZE: 2G          # Codemagic personal accounts: 3 GB cache per workflow in total
+        CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+        CCACHE_COMPRESS: "1"
+        CCACHE_COMPILERCHECK: content
+        CCACHE_NOHASHDIR: "1"
+    cache:
+      cache_paths:
+        - $HOME/Library/Caches/ccache     # compiler cache (game code needs -fno-pch-timestamp to hit; in app/CMakeLists.txt)
+        - $HOME/mk9-cache/ios-libs        # iPhoneOS MoltenVK / SPIR-V static archives
+        - $HOME/mk9-cache/thirdparty      # third-party sources (sdk/thirdparty)
+    scripts:
+      - name: Private repository only
+        script: |
+          set -euo pipefail
+          # Paths built from $HOME / $CM_BUILD_DIR are exported here (later steps read them from CM_ENV).
+          { echo "MK9_CACHE=$HOME/mk9-cache"; echo "CCACHE_DIR=$HOME/Library/Caches/ccache"; echo "CCACHE_BASEDIR=$CM_BUILD_DIR"; } >> "$CM_ENV"
+          p=$(GH_TOKEN="$GH_TOKEN" gh api "repos/$PRIV_REPO" --jq .private)
+          echo "private=$p"
+          [ "$p" = "true" ] || { echo "refusing to run: $PRIV_REPO is not private"; exit 1; }
+
+      - name: Tools and Xcode
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version
+          brew install cmake ninja ccache zstd > /dev/null 2>&1 || true
+          cmake --version | head -1; ninja --version; ccache --version | head -1
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+          mkdir -p "$MK9_CACHE" "$CCACHE_DIR"
+
+      - name: Third-party sources (cached)
+        script: |
+          set -euo pipefail
+          key=$(cat tools/fetch_thirdparty.py sdk/thirdparty/CMakeLists.txt | shasum -a 256 | cut -c1-64)
+          c="$MK9_CACHE/thirdparty"
+          if [ -f "$c/.mk9-key" ] && [ "$(cat "$c/.mk9-key")" = "$key" ]; then
+            echo "third-party cache hit"
+            rsync -a --exclude .mk9-key "$c/" sdk/thirdparty/
+          else
+            echo "third-party cache miss"
+            ok=0
+            for i in 1 2 3; do python3 tools/fetch_thirdparty.py > fetch.log 2>&1 && { ok=1; break; }; tail -5 fetch.log; sleep $((i * 20)); done
+            [ "$ok" = 1 ]
+            tail -3 fetch.log
+            rm -rf "$c"; mkdir -p "$c"; rsync -a sdk/thirdparty/ "$c/"; echo "$key" > "$c/.mk9-key"
+          fi
+          git checkout -- sdk/thirdparty
+
+      - name: iPhoneOS MoltenVK / SPIR-V archives (cached)
+        script: |
+          set -euo pipefail
+          key="mvk-ios15-$XENIOS_BRANCH-$(shasum -a 256 ci/moltenvk-ios/CMakeLists.txt | cut -c1-64)"
+          libdir="$MK9_CACHE/ios-libs"
+          if [ -f "$libdir/.mk9-key" ] && [ "$(cat "$libdir/.mk9-key")" = "$key" ] && [ -f "$libdir/libMoltenVK.a" ]; then
+            echo "MoltenVK cache hit"
+          else
+            echo "MoltenVK cache miss: building"
+            t="$HOME/mvk-tmp"; rm -rf "$t"; mkdir -p "$t"
+            git clone --depth 1 --branch "$XENIOS_BRANCH" https://github.com/xenios-jp/XeniOS.git "$t/XeniOS"
+            cd "$t/XeniOS"
+            git submodule update --init --depth 1 third_party/MoltenVK third_party/SPIRV-Cross \
+              third_party/SPIRV-Tools third_party/SPIRV-Headers third_party/Vulkan-Headers third_party/cereal
+            git -C third_party/MoltenVK log -1 --format='MoltenVK %h %cd'
+            cmake -S "$CM_BUILD_DIR/ci/moltenvk-ios" -B "$t/mvk-build" -G Ninja \
+              -DTP="$t/XeniOS/third_party" \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$t/mvk-build" --target mvk_ios_libs --parallel "$(sysctl -n hw.ncpu)"
+            rm -rf "$libdir"; mkdir -p "$libdir"; b="$t/mvk-build"
+            cp "$(find "$b" -name libMoltenVK.a | head -1)" "$libdir/libMoltenVK.a"
+            cp "$(find "$b" -name libMoltenVK_Common.a | head -1)" "$libdir/libMoltenVK_Common.a"
+            cp "$(find "$b" -name libMoltenVK_ShaderConverter.a | head -1)" "$libdir/libMoltenVK_ShaderConverter.a"
+            cp "$(find "$b" -name libspirv-cross.a | head -1)" "$libdir/libspirv-cross.a"
+            spvt="$(find "$b" -name 'libSPIRV-Tools.a' | head -1)"; [ -z "$spvt" ] && spvt="$(find "$b" -name 'libSPIRV-Tools-static.a' | head -1)"
+            cp "$spvt" "$libdir/libSPIRV-Tools.a"
+            echo "$key" > "$libdir/.mk9-key"
+            cd "$CM_BUILD_DIR"; rm -rf "$t"
+          fi
+          ls -la "$libdir"
+
+      - name: Private inputs (generated code, shader caches)
+        script: |
+          set -euo pipefail
+          in="$HOME/mk9-in"; x="$HOME/mk9-extra"; rm -rf "$in" "$x"; mkdir -p "$in" "$x"
+          # Release assets through the API (Accept: application/octet-stream); the token is never printed.
+          GH_TOKEN="$GH_TOKEN" gh release download ios-inputs -R "$PRIV_REPO" -p gen.tar.zst -p extra.tar.zst -p SHA256SUMS -D "$in"
+          (cd "$in" && shasum -a 256 -c SHA256SUMS)
+          zstd -dc "$in/gen.tar.zst" | tar -x -C app
+          zstd -dc "$in/extra.tar.zst" | tar -x -C "$x"
+          cp "$x/mk9_game_files.txt" app/mk9_game_files.txt
+          for h in app/generated/*/*_pch.h; do python3 tools/pch_addr_d_fix.py "$h"; done
+          rm -rf "$in"
+          du -sh app/generated "$x"
+
+      - name: Configure
+        script: |
+          set -euo pipefail
+          x="$HOME/mk9-extra"
+          cmake -S app -B out/ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_USE_VULKAN=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
+            -DREXGLUE_MOLTENVK_IOS_LIB_DIR="$MK9_CACHE/ios-libs" \
+            -DMK9_ANDROID_RENUT_SHADER_CACHE_CPP="$x/cache/shader_cache.cpp" \
+            -DRENUT_PREBUILT_HOST_SHADERS_DIR="$x/prebuilt/host_shaders" \
+            -DSA2_PREBUILT_SHADER_DIR="$x/prebuilt/generated-shaders" \
+            -DSA2_GLSLANG_VALIDATOR=/usr/bin/true -DRENUT_SHADER_DUMP_DIR="$x/prebuilt" \
+            -DMK9_IOS_BUILD_NUMBER="${MK9_BUILD_NUMBER:-8}" > cfg.log 2>&1 || { tail -60 cfg.log; exit 1; }
+          tail -5 cfg.log
+
+      - name: Build (engine first, then the game code)
+        script: |
+          set -uo pipefail
+          ccache -z > /dev/null
+          cd out/ios
+          objs=$(ninja -t query MK9.app/MK9 | sed -E 's/^ *//; s/^\|\|? *//' | grep -E '\.(o|a)$' | grep -v mk9_recomp | sort -u || true)
+          echo "engine targets: $(echo "$objs" | wc -l)"
+          if ! ninja -k 0 -j "$(sysctl -n hw.ncpu)" $objs > ../../engine.log 2>&1; then
+            echo "failed edges: $(grep -c '^FAILED' ../../engine.log)"; grep '^FAILED' ../../engine.log | head -80
+            grep -A6 -E 'error:' ../../engine.log | head -600; echo "engine compile failed"
+            ccache -s -v || true; exit 1
+          fi
+          if ! ninja -k 0 -j "$(sysctl -n hw.ncpu)" MK9 > ../../game.log 2>&1; then
+            echo "failed edges: $(grep -c '^FAILED' ../../game.log)"; grep '^FAILED' ../../game.log | head -80
+            grep -B2 -A10 -E 'error:|ld: |Undefined symbols' ../../game.log | head -600; tail -40 ../../game.log
+            ccache -s -v || true; exit 1
+          fi
+          ccache -s | head -12
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          app="$(find out/ios sdk/out -maxdepth 3 -name 'MK9.app' -type d 2>/dev/null | head -1)"
+          test -n "$app"
+          # MoltenVK's Objective-C categories must be in the executable (r5 crashed at launch without them).
+          nm -m "$app/MK9" > "$HOME/mk9.nm"
+          echo "MoltenVK category methods: $(grep -c '(MoltenVK)' "$HOME/mk9.nm" || true)"
+          grep 'CAMetalLayer(MoltenVK)' "$HOME/mk9.nm" || { echo "CAMetalLayer+MoltenVK category missing from MK9"; exit 1; }
+          otool -l "$app/MK9" > "$HOME/mk9.lc"; grep -A3 'sectname __objc_catlist' "$HOME/mk9.lc" || true
+          # MetalFX must be linked, weakly (iOS 15 still starts; the scaler is only created where supported).
+          otool -L "$app/MK9" | grep 'MetalFX.framework' || { echo "MetalFX.framework not linked into MK9"; exit 1; }
+          grep -B1 -A3 'LC_LOAD_WEAK_DYLIB' "$HOME/mk9.lc" | grep -q 'MetalFX.framework' \
+            || { echo "MetalFX.framework is not weak-linked"; exit 1; }
+          grep -E 'MTLFXSpatialScaler' "$HOME/mk9.nm" | head -3 \
+            || { echo "MetalFX scaler code (metalfx_ios.mm) is not in MK9"; exit 1; }
+          rm -rf ipa; mkdir -p ipa/Payload
+          cp -R "$app" ipa/Payload/
+          xcrun actool app/ios/Assets.xcassets --compile ipa/Payload/MK9.app --platform iphoneos \
+            --minimum-deployment-target 15.0 --app-icon AppIcon --target-device iphone --target-device ipad \
+            --output-partial-info-plist "$HOME/actool-info.plist" \
+            --output-format human-readable-text --notices --warnings --errors
+          /usr/libexec/PlistBuddy -c "Merge $HOME/actool-info.plist" ipa/Payload/MK9.app/Info.plist
+          test -f ipa/Payload/MK9.app/Assets.car
+          plutil -extract CFBundleIcons xml1 -o - ipa/Payload/MK9.app/Info.plist
+          ls -la ipa/Payload/MK9.app
+          strip -x ipa/Payload/MK9.app/MK9
+          codesign -f -s - --entitlements app/ios/MK9.entitlements ipa/Payload/MK9.app
+          codesign -d --entitlements - ipa/Payload/MK9.app || true
+          plutil -p ipa/Payload/MK9.app/Info.plist | head -40
+          mkdir -p build/ios
+          (cd ipa && zip -qry ../build/ios/app-ios.ipa Payload)
+          ls -la build/ios/app-ios.ipa; shasum -a 256 build/ios/app-ios.ipa
+          otool -L ipa/Payload/MK9.app/MK9 | head -30
+          lipo -info ipa/Payload/MK9.app/MK9
+
+      - name: Release (private repository)
+        script: |
+          set -euo pipefail
+          [ "${PUBLISH:-true}" = "true" ] || { echo "PUBLISH is not true; artifact only"; exit 0; }
+          p=$(GH_TOKEN="$GH_TOKEN" gh api "repos/$PRIV_REPO" --jq .private)
+          [ "$p" = "true" ] || { echo "not private, not uploading"; exit 1; }
+          tag="ios-$(date -u +%Y%m%d)-r${MK9_BUILD_NUMBER:-8}"
+          if GH_TOKEN="$GH_TOKEN" gh release view "$tag" -R "$PRIV_REPO" > /dev/null 2>&1; then tag="$tag-cm$BUILD_NUMBER"; fi
+          GH_TOKEN="$GH_TOKEN" gh release create "$tag" build/ios/app-ios.ipa -R "$PRIV_REPO" --target "$CM_COMMIT" \
+            --title "$tag" --notes "Unsigned iOS build (arm64, iOS 15+). Codemagic build $BUILD_NUMBER." --prerelease
+          GH_TOKEN="$GH_TOKEN" gh release view "$tag" -R "$PRIV_REPO" --json url,assets -q '.url, (.assets[] | .url)'
+
+      - name: ccache stats
+        script: |
+          ccache -s -v || true
+          du -sh "$CCACHE_DIR" "$MK9_CACHE"/* 2>/dev/null || true
+    artifacts:
+      - build/**/app-ios.ipa
+      - engine.log
+      - game.log
+      - cfg.log
