@@ -17,11 +17,12 @@ on:
         default: true
       build_number:
         description: CFBundleVersion
-        default: '6'
+        default: '7'
         required: false
 
 permissions:
   contents: write
+  actions: write   # prune superseded ios-ccache entries (see "Save ccache")
 
 concurrency:
   group: ios
@@ -187,12 +188,28 @@ jobs:
           if-no-files-found: ignore
           retention-days: 5
 
+      # Compiler cache: restored above from the newest ios-ccache-v1-* entry, saved on every outcome (a failed run keeps
+      # what it compiled, e.g. the ~45 min of generated game code), stats printed whatever happened.
+      - name: ccache stats
+        if: always()
+        run: |
+          ccache -s -v || true
+          du -sh .ccache || true
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ios-ccache-v1-${{ github.sha }}-${{ github.run_attempt }}
+          key: ios-ccache-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Prune older ccache entries
+        if: always()
+        continue-on-error: true
+        run: |
+          # Keep the repository's 10 GB cache budget for the newest compiler cache (each entry is a full snapshot).
+          keep="ios-ccache-v1-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          keys=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=ios-ccache-v1-&per_page=100" --jq '.actions_caches[].key')
+          echo "$keys" | grep -qx "$keep" || { echo "this run's ccache entry is not there; keeping the older ones"; exit 0; }
+          echo "$keys" | while read -r k; do [ "$k" = "$keep" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$k" > /dev/null || true; done
 
       - name: Package unsigned IPA
         run: |

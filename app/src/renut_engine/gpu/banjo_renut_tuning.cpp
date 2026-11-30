@@ -22,6 +22,11 @@
 #include <thread>
 
 #include <rex/platform.h>
+#if REX_PLATFORM_IOS
+#include <future>
+#include <memory>
+#include <SDL3/SDL_events.h>
+#endif
 
 #if REX_PLATFORM_SWITCH
 #include <pthread.h>
@@ -1519,6 +1524,27 @@ void BeforeDeviceCreated() {
   REXLOG_INFO("[renut] pipeline cache {} (banjo_renut_pipeline_cache), key \"{}\"", path.string(), tag);
 }
 
+#if REX_PLATFORM_IOS
+// ios-port (2026-11-30): iOS suspends a backgrounded app as soon as the delegate callback returns and later kills it
+// without a word, and the background save of the profiler's event watch (renut_engine/perf/mk9_perf.cpp) only exists
+// when mk9_perf is on (off by default on iOS: no tester package). So the pipeline cache (Documents/cache/
+// renut_pipelines.bin) is saved here on DID_ENTER_BACKGROUND / TERMINATING, inside the callback (the app stays awake
+// until it returns), on a helper thread waited for at most 3 s so a busy driver lock can never hang the UI thread.
+bool SDLCALL SavePipelineCacheOnBackground(void *, SDL_Event *e) {
+  if (e->type != SDL_EVENT_DID_ENTER_BACKGROUND && e->type != SDL_EVENT_TERMINATING)
+    return true;
+  const char *why = e->type == SDL_EVENT_TERMINATING ? "iOS: terminating" : "iOS: went to the background";
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> finished = done->get_future();
+  std::thread([why, done] {
+    SaveNow(why);
+    done->set_value();
+  }).detach();
+  finished.wait_for(std::chrono::seconds(3));
+  return true;
+}
+#endif
+
 void OnDeviceCreated(plume::RenderDevice *device) {
   g_render_device = device;  // mk9-nx (2026-10-21): the position diagnostics' reads
   if (device && ::renut::gpu::IsVulkan()) {
@@ -1531,6 +1557,10 @@ void OnDeviceCreated(plume::RenderDevice *device) {
   if (!device || !PipelineCacheOn())
     return;
   g_saver.device = device;
+#if REX_PLATFORM_IOS
+  static std::once_flag ios_watch;
+  std::call_once(ios_watch, [] { SDL_AddEventWatch(SavePipelineCacheOnBackground, nullptr); });
+#endif
   g_saver.stop = false;
   g_saver.thread = std::thread([] {
 #if REX_PLATFORM_SWITCH

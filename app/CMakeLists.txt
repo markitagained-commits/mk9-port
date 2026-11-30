@@ -26,6 +26,10 @@ if(IOS)
     # ios-port: the UIKit / Metal / MetalFX glue is Objective-C++ (ARC).
     enable_language(OBJC OBJCXX)
     set(REXGLUE_RECOMP_DEBUG_INFO "none" CACHE STRING "" FORCE)
+    # ios-port (2026-11-30): no source-file timestamps in clang's precompiled headers. CI extracts the generated game
+    # code fresh every run, so a timestamped .pch differed each time and every TU including it (all of mk9_recomp,
+    # ~45 min, plus the SDK's pch targets) missed ccache: 424 / 1113 hits in runs 46443335884 and 46512730151 alike.
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-Xclang=-fno-pch-timestamp>)
 endif()
 include(generated/rexglue.cmake)
 if(IOS)
