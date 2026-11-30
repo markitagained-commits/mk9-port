@@ -117,8 +117,9 @@ static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"720p"
   self.upscaler.selectedSegmentIndex = [[d stringForKey:@"MK9Upscaler"] isEqualToString:@"bilinear"] ? 1 : 0;
   UILabel *upscalerNote =
       [self label:metalfx ? @"Upscaler — MetalFX is supported on this iPhone."
-                          : @"Upscaler — this iPhone's GPU does not support MetalFX (needs A13 or newer and iOS 16): "
-                            @"the picture is scaled with plain bilinear filtering."
+                          : @"Upscaler — MetalFX is not available here (needs iOS 16 and a GPU that "
+                            @"MTLFXSpatialScalerDescriptor supportsDevice: accepts): the picture is scaled with plain "
+                            @"bilinear filtering."
              size:13
              bold:NO];
 

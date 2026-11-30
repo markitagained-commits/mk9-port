@@ -36,8 +36,10 @@ perceptual colour processing). The frame's `MTLTexture` and MoltenVK's `MTLComma
 `MTLCommandBuffer` on the same queue, then the present pass. Gated at run time by `ios_upscaler = "metalfx"` and
 `[MTLFXSpatialScalerDescriptor supportsDevice:]` (iOS 16+); otherwise, and after any failure, plain bilinear.
 
-**iPhone XR (A12):** Apple documents MetalFX for Apple GPU family 6+ (A13 Bionic and newer) on iOS 16+, so the XR
-reports `supportsDevice: NO` and uses the bilinear scan-out. The launcher shows which case applies on the device.
+**iPhone XR (A12):** Apple's Metal Feature Set Tables list MetalFX spatial upscaling from the Apple3 GPU family
+(A9) on iOS 16+, and the A12 is Apple5, so the XR is expected to take the MetalFX path. The deciding check is the
+run-time `[MTLFXSpatialScalerDescriptor supportsDevice:]`; if it says NO (or iOS is older than 16, or the scaler fails),
+the game uses the bilinear scan-out. The launcher shows which case applies on the device.
 
 ## Install (unsigned IPA)
 
