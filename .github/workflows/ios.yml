@@ -162,7 +162,7 @@ jobs:
           ccache -z > /dev/null
           cd out/ios
           # Engine = every direct input of the executable (objects and static libraries) except the generated game code.
-          objs=$(ninja -t query MK9.app/MK9 | sed 's/^ *//' | grep -E '\.(o|a)$' | grep -v mk9_recomp || true)
+          objs=$(ninja -t query MK9.app/MK9 | sed -E 's/^ *//; s/^\|\|? *//' | grep -E '\.(o|a)$' | grep -v mk9_recomp | sort -u || true)
           echo "engine targets: $(echo "$objs" | wc -l)"
           if ! ninja -k 0 -j "$(sysctl -n hw.ncpu)" $objs > ../../engine.log 2>&1; then
             echo "failed edges: $(grep -c '^FAILED' ../../engine.log)"; grep '^FAILED' ../../engine.log | head -80
