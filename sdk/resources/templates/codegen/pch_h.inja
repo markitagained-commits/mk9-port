@@ -168,6 +168,8 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_STORE_D_U16(r, d, y) REX_STORE_U16((u32)(r) + (d), y)
 #define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
 #define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
+// ios-port: the address form tools/float_loads.py (REX_LOAD_D_F32) uses, with the physical-window offset.
+#define REX_ADDR_D(r, d) (base + (u32)((u32)(r) + (d)) + REX_PHYS_HOST_OFFSET((u32)(r) + (d)))
 #else
 #define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
 #define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))

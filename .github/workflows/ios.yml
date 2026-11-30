@@ -130,6 +130,7 @@ jobs:
           zstd -dc "$RUNNER_TEMP/in/gen.tar.zst" | tar -x -C app
           mkdir -p "$RUNNER_TEMP/extra" && zstd -dc "$RUNNER_TEMP/in/extra.tar.zst" | tar -x -C "$RUNNER_TEMP/extra"
           cp "$RUNNER_TEMP/extra/mk9_game_files.txt" app/mk9_game_files.txt
+          for h in app/generated/*/*_pch.h; do python3 tools/pch_addr_d_fix.py "$h"; done
           rm -rf "$RUNNER_TEMP/in"
           du -sh app/generated "$RUNNER_TEMP/extra"
 
