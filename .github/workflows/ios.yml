@@ -17,7 +17,7 @@ on:
         default: true
       build_number:
         description: CFBundleVersion
-        default: '1'
+        default: '6'
         required: false
 
 permissions:
@@ -198,8 +198,25 @@ jobs:
         run: |
           app="$(find out/ios sdk/out -maxdepth 3 -name 'MK9.app' -type d | head -1)"
           test -n "$app"
+          # MoltenVK's Objective-C categories must be in the executable (run 46443335884 crashed at launch with
+          # "-[CAMetalLayer naturalDrawableSizeMVK]: unrecognized selector": no __objc_catlist). Checked on the
+          # unstripped binary; the build fails here instead of on the phone.
+          nm -m "$app/MK9" > "$RUNNER_TEMP/mk9.nm"
+          echo "MoltenVK category methods: $(grep -c '(MoltenVK)' "$RUNNER_TEMP/mk9.nm" || true)"
+          grep 'CAMetalLayer(MoltenVK)' "$RUNNER_TEMP/mk9.nm" || { echo "::error::CAMetalLayer+MoltenVK category missing from MK9"; exit 1; }
+          otool -l "$app/MK9" > "$RUNNER_TEMP/mk9.lc"; grep -A3 'sectname __objc_catlist' "$RUNNER_TEMP/mk9.lc" || true
           mkdir -p ipa/Payload
           cp -R "$app" ipa/Payload/
+          # App icon: compile app/ios/Assets.xcassets (AppIcon, one 1024 px universal image; actool renders the
+          # sizes) into Assets.car + AppIcon*.png in the bundle and merge actool's partial Info.plist (CFBundleIcons).
+          xcrun actool app/ios/Assets.xcassets --compile ipa/Payload/MK9.app --platform iphoneos \
+            --minimum-deployment-target 15.0 --app-icon AppIcon --target-device iphone --target-device ipad \
+            --output-partial-info-plist "$RUNNER_TEMP/actool-info.plist" \
+            --output-format human-readable-text --notices --warnings --errors
+          /usr/libexec/PlistBuddy -c "Merge $RUNNER_TEMP/actool-info.plist" ipa/Payload/MK9.app/Info.plist
+          test -f ipa/Payload/MK9.app/Assets.car
+          plutil -extract CFBundleIcons xml1 -o - ipa/Payload/MK9.app/Info.plist
+          ls -la ipa/Payload/MK9.app
           strip -x ipa/Payload/MK9.app/MK9
           # Ad-hoc signature carrying the entitlements (TrollStore keeps them; AltStore / Sideloadly re-sign).
           codesign -f -s - --entitlements app/ios/MK9.entitlements ipa/Payload/MK9.app
