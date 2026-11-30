@@ -325,7 +325,11 @@ struct NvkSwitchSet4 {
   int32_t off;
   NvkSwitchSet4Counts total;
 };
+// ios-port: Apple's linker refuses undefined weak references in an executable (no NVK there): the contracts are
+// declared only off Apple, and read through NvkSet4() / NvkSwitchDrawContract() / NvkPreloadPipeline() below.
+#if !defined(__APPLE__)
 extern NvkSwitchSet4 nvk_switch_set4 __attribute__((weak));
+#endif
 // banjo-nx: the cause of the last rejected draw (ring thread), for the frame trace (banjo_trace_frame_s).
 uint32_t g_banjo_last_reject_cause = 0;
 }
@@ -358,16 +362,37 @@ struct NvkSwitchDraw {
   uint64_t counts[13];    // enum nvk_sw_count
   NvkSwImprovement improvements[5];  // emission, cbufs, dynamic, set4_fast (not applied), prefetch
 };
+#if !defined(__APPLE__)
 extern NvkSwitchDraw nvk_switch_draw __attribute__((weak));
 // sa2-nx: the Mesa tree the Switch build links (mesa-switch-main-nfsmw-source) exports the same structure, field
 // for field (version, measure, measure_failures, environment, ticks, 16 parts, 13 counts, 5 improvements), under
 // nfsmw-nx's name: without this the weak reference above stayed null and NVK's per-draw paths were never asked for.
 extern NvkSwitchDraw nvk_switch_dibujo __attribute__((weak));
 void vk_switch_preload_pipeline(VkPipeline pipeline) __attribute__((weak));
+#endif
 }
 static NvkSwitchDraw* NvkSwitchDrawContract() {
+#if defined(__APPLE__)
+  return nullptr;
+#else
   NvkSwitchDraw* const named = &nvk_switch_draw;
   return named != nullptr ? named : &nvk_switch_dibujo;
+#endif
+}
+static NvkSwitchSet4* NvkSet4() {
+#if defined(__APPLE__)
+  return nullptr;
+#else
+  return &nvk_switch_set4;
+#endif
+}
+using NvkPreloadFn = void (*)(VkPipeline);
+static NvkPreloadFn NvkPreloadPipeline() {
+#if defined(__APPLE__)
+  return nullptr;
+#else
+  return vk_switch_preload_pipeline;
+#endif
 }
 static_assert(sizeof(NvkSwitchDraw) == 24 + 16 * 16 + 13 * 8 + 5 * 40, "NvkSwitchDraw: same size as in NVK");
 /*
@@ -4271,8 +4296,8 @@ class DrawsVulkanImpl final : public DrawsVulkan {
     }
     // The pipeline about to be bound, prefetched into the cache several us before its vkCmdBindPipeline
     // (PRFM only: it reads and writes nothing and cannot fail).
-    if (nvk_preload_app_ && pipeline != pipeline_bound_ && vk_switch_preload_pipeline) {
-      vk_switch_preload_pipeline(pipeline);
+    if (const NvkPreloadFn preload = NvkPreloadPipeline(); nvk_preload_app_ && pipeline != pipeline_bound_ && preload) {
+      preload(pipeline);
     }
 
     Stage(5, mark);
@@ -4882,7 +4907,7 @@ class DrawsVulkanImpl final : public DrawsVulkan {
    */
   void ControlSet4() {
     const bool request = REXCVAR_GET(sa2_native_set4_differences);
-    NvkSwitchSet4* const nvk = &nvk_switch_set4;
+    NvkSwitchSet4* const nvk = NvkSet4();
     const bool with_patch = nvk != nullptr && nvk->version == 1;
     if (request != set4_request_ || !set4_recorded_request_) {
       set4_request_ = request;
@@ -5068,7 +5093,7 @@ class DrawsVulkanImpl final : public DrawsVulkan {
           pct(set4_changes_[6]), pct(set4_changes_[7]), pct(set4_first_), reuploaded_vs_[0], reuploaded_vs_[1],
           reuploaded_vs_[2], reuploaded_ps_[0], reuploaded_ps_[1], reuploaded_ps_[2], deduped_constants_[0],
           deduped_constants_[1]);
-      if (NvkSwitchSet4* const nvk = &nvk_switch_set4; nvk != nullptr && nvk->version == 1) {
+      if (NvkSwitchSet4* const nvk = NvkSet4(); nvk != nullptr && nvk->version == 1) {
         const uint64_t counts[9] = {__atomic_load_n(&nvk->total.bindings_difference, __ATOMIC_RELAXED),
                                      __atomic_load_n(&nvk->total.complete_bindings, __ATOMIC_RELAXED),
                                      __atomic_load_n(&nvk->total.writes_root, __ATOMIC_RELAXED),
