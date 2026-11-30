@@ -25,9 +25,17 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <link.h>
 #include <signal.h>
+#if defined(__APPLE__)
+// ios-port: Darwin has no ELF program headers (link.h), no SYS_gettid and no POSIX per-thread CPU-time timers
+// (timer_create): the sampler is off there and libmain.so's range/BuildId stay empty; the 5 s blocks still run.
+#include <pthread.h>
+#define MK9_PERF_SAMPLER 0
+#else
+#include <link.h>
 #include <sys/syscall.h>
+#define MK9_PERF_SAMPLER 1
+#endif
 #include <unistd.h>
 
 #include <SDL3/SDL_events.h>
@@ -138,6 +146,16 @@ bool ReadEnabled() {
   return std::strstr(cmd, ".tester") != nullptr;
 }
 
+int Tid() {
+#if defined(__APPLE__)
+  uint64_t tid = 0;
+  pthread_threadid_np(nullptr, &tid);
+  return int(tid);
+#else
+  return int(syscall(SYS_gettid));
+#endif
+}
+
 // ---- The sampler (SIGPROF on per-thread CPU-time timers) ---------------------------------------------------------
 
 constexpr int kThreads = 2;  // 0: game, 1: render
@@ -170,12 +188,15 @@ struct Sampled {
   Table pc, caller;
   std::atomic<uint64_t> samples{0};
   std::atomic<bool> armed{false};
+#if MK9_PERF_SAMPLER
   timer_t timer{};
+#endif
 };
 Sampled *g_sampled = nullptr;
 std::atomic<bool> g_running{false};  // Init done
 std::atomic<bool> g_sampling{false};
 
+#if MK9_PERF_SAMPLER
 void OnSigprof(int, siginfo_t *si, void *uc) {
   if (!si || si->si_code != SI_TIMER || !g_sampled) return;
   const int slot = si->si_value.sival_int;
@@ -219,9 +240,9 @@ void SampleThisThread(int slot) {
   sev.sigev_signo = SIGPROF;
   sev.sigev_value.sival_int = slot;
 #if defined(__BIONIC__)
-  sev.sigev_notify_thread_id = int(syscall(SYS_gettid));
+  sev.sigev_notify_thread_id = Tid();
 #else
-  sev._sigev_un._tid = int(syscall(SYS_gettid));
+  sev._sigev_un._tid = Tid();
 #endif
   timer_t timer{};
   if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &timer) != 0) {
@@ -237,9 +258,16 @@ void SampleThisThread(int slot) {
     return;
   }
   g_sampled[slot].timer = timer;
-  Event("sampler: %s thread (tid %d) sampled at %d Hz of its CPU time", kThreadName[slot], int(syscall(SYS_gettid)),
+  Event("sampler: %s thread (tid %d) sampled at %d Hz of its CPU time", kThreadName[slot], Tid(),
         hz);
 }
+#else
+void SampleThisThread(int slot) {
+  static std::atomic<bool> told{false};
+  if (!told.exchange(true)) Event("sampler: not available on this platform (no per-thread CPU-time timers)");
+  (void)slot;
+}
+#endif
 
 // ---- Files -------------------------------------------------------------------------------------------------------
 
@@ -267,6 +295,7 @@ std::string Fmt(const char *format, ...) {
 double Since(const State &s) { return std::chrono::duration<double>(Clock::now() - s.start).count(); }
 
 // libmain.so's address range and GNU build id (the symbolizer's key).
+#if !defined(__APPLE__)
 int FindMain(dl_phdr_info *info, size_t, void *data) {
   State &s = *static_cast<State *>(data);
   const char *name = info->dlpi_name ? info->dlpi_name : "";
@@ -302,6 +331,7 @@ int FindMain(dl_phdr_info *info, size_t, void *data) {
   s.main_hi = hi;
   return 1;
 }
+#endif
 
 std::string ReadSmall(const char *path) {
   char buf[256] = {};
@@ -725,7 +755,9 @@ void Init() {
     prev.replace_extension(".prev.txt");
     if (std::filesystem::exists(p, ec)) std::filesystem::rename(p, prev, ec);
   }
+#if !defined(__APPLE__)
   dl_iterate_phdr(FindMain, &s);
+#endif
   const std::time_t now = std::time(nullptr);
   char when[64] = {};
   std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S %z", std::localtime(&now));
@@ -760,7 +792,7 @@ void OnGameFrame() {
   if (!registered) {
     registered = true;
     SampleThisThread(0);
-    Event("first game frame (Swap) on tid %d", int(syscall(SYS_gettid)));
+    Event("first game frame (Swap) on tid %d", Tid());
   }
   const uint64_t now = pp::NowNs();
   const uint64_t cpu = ThreadCpuNs();

@@ -81,7 +81,7 @@ id<MTLTexture> ExportTexture(State &g, plume::RenderTexture *texture) {
   objects.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
   objects.pNext = &info;
   g.export_objects(g.vk_device, &objects);
-  return (__bridge id<MTLTexture>)info.mtlTexture;
+  return info.mtlTexture;  // vulkan_metal.h types it id<MTLTexture> under Objective-C
 }
 
 bool Init(State &g, VideoState &s) {
@@ -120,8 +120,8 @@ bool Init(State &g, VideoState &s) {
   objects.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
   objects.pNext = &queue_info;
   g.export_objects(g.vk_device, &objects);
-  g.device = (__bridge id<MTLDevice>)dev_info.mtlDevice;
-  g.queue = (__bridge id<MTLCommandQueue>)queue_info.mtlCommandQueue;
+  g.device = dev_info.mtlDevice;
+  g.queue = queue_info.mtlCommandQueue;
   if (!g.device || !g.queue) {
     Fail(g, "MoltenVK did not export its MTLDevice / MTLCommandQueue");
     return false;

@@ -161,10 +161,30 @@ jobs:
         run: |
           ccache -z > /dev/null
           cd out/ios
-          objs=$(ninja -t query MK9.app/MK9 | grep '\.o$' | grep -v mk9_recomp | sed 's/^ *//')
-          ninja -k 0 -j "$(sysctl -n hw.ncpu)" $objs > ../../engine.log 2>&1 || { grep -B2 -A12 'error:' ../../engine.log | head -200; echo "::error::engine compile failed"; exit 1; }
-          ninja -j "$(sysctl -n hw.ncpu)" MK9 > ../../game.log 2>&1 || { grep -B2 -A12 -E 'error:|ld: |Undefined symbols' ../../game.log | head -250; tail -40 ../../game.log; exit 1; }
+          # Engine = every direct input of the executable (objects and static libraries) except the generated game code.
+          objs=$(ninja -t query MK9.app/MK9 | sed 's/^ *//' | grep -E '\.(o|a)$' | grep -v mk9_recomp || true)
+          echo "engine targets: $(echo "$objs" | wc -l)"
+          if ! ninja -k 0 -j "$(sysctl -n hw.ncpu)" $objs > ../../engine.log 2>&1; then
+            echo "failed edges: $(grep -c '^FAILED' ../../engine.log)"; grep '^FAILED' ../../engine.log | head -80
+            grep -A6 -E 'error:' ../../engine.log | head -600; echo "::error::engine compile failed"; exit 1
+          fi
+          if ! ninja -k 0 -j "$(sysctl -n hw.ncpu)" MK9 > ../../game.log 2>&1; then
+            echo "failed edges: $(grep -c '^FAILED' ../../game.log)"; grep '^FAILED' ../../game.log | head -80
+            grep -B2 -A10 -E 'error:|ld: |Undefined symbols' ../../game.log | head -600; tail -40 ../../game.log; exit 1
+          fi
           ccache -s | head -12
+
+      - name: Build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-logs
+          path: |
+            engine.log
+            game.log
+            cfg.log
+          if-no-files-found: ignore
+          retention-days: 5
 
       - name: Save ccache
         if: always()
