@@ -310,6 +310,10 @@ public:
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
   static void KickLocked();
+  // ios-port (2026-11-30): ends the open list here and submits it (no fence, no semaphores), the frame going on in a
+  // kick list of the slot, so work encoded outside Vulkan on MoltenVK's MTLCommandQueue (MetalFX, metalfx_ios.mm)
+  // lands between the frame's scene and its present pass. False when the slot has no kick list left.
+  static bool SubmitPartLocked();
   static void NoteDrawLocked();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();

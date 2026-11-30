@@ -28,6 +28,7 @@
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/platform/env.h>
+#include <cstdlib>
 #include <rex/string.h>
 #if defined(__ANDROID__)
 #include <rex/main_android.h>
@@ -80,7 +81,15 @@ extern "C" char** __system_argv;
 #endif
 
 std::filesystem::path GetExecutablePath() {
-#if defined(__APPLE__)
+#if REX_PLATFORM_IOS
+  // ios-port (2026-11-30): the bundle is read-only and replaced on every update. The app's Documents folder plays
+  // the role of the executable's folder (mk9.toml, logs, cache, saves, game_root), as the files folder does on
+  // Android; a file name inside it is returned.
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    return std::filesystem::path(home) / "Documents" / "mk9";
+  }
+  return {};
+#elif defined(__APPLE__)
   // Darwin has no /proc; query the executable path via the dyld API. The first
   // call reports the required buffer size.
   uint32_t executable_path_size = 0;
@@ -157,7 +166,9 @@ std::filesystem::path GetExecutableFolder() {
 }
 
 std::filesystem::path GetUserFolder() {
-#if defined(__ANDROID__)
+#if REX_PLATFORM_IOS
+  return GetExecutableFolder();
+#elif defined(__ANDROID__)
   // android-port: no XDG and no useful HOME; the data goes next to the "executable", as on Switch.
   return rex::GetAndroidDataFolder();
 #elif defined(__SWITCH__)

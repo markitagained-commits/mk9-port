@@ -383,6 +383,13 @@ int Memory::MapViewsMac() {
   void* reserved_base = mmap(nullptr, total_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (reserved_base == MAP_FAILED) {
     REXSYS_ERROR("MapViewsMac: reserve failed: {}", std::strerror(errno));
+#if REX_PLATFORM_IOS
+    // ios-port: without com.apple.developer.kernel.extended-virtual-addressing an iPhone app's address space is
+    // too small for the 4.5 GB guest window (4 GB virtual + 512 MB physical views).
+    REXSYS_ERROR("iOS: the 4.5 GB guest address window could not be reserved. Install the app with the "
+                 "extended-virtual-addressing entitlement (TrollStore, or a paid developer certificate in "
+                 "Sideloadly/AltStore); a free Apple ID strips it.");
+#endif
     return 1;
   }
 
@@ -394,8 +401,17 @@ int Memory::MapViewsMac() {
                                            map_info[n].virtual_address_start + 1);
     size_t file_offset = static_cast<size_t>(map_info[n].target_address & granularity_mask);
     void* target_address = mapping_base + map_info[n].virtual_address_start;
+#if REX_PLATFORM_IOS
+    // ios-port: the backing is a mach memory entry (memory_posix.cpp), mapped with vm_map over the reservation.
+    void* result = rex::memory::MapFileView(mapping_, target_address, view_size,
+                                            rex::memory::PageAccess::kReadWrite, file_offset);
+    if (!result) {
+      result = MAP_FAILED;
+    }
+#else
     void* result = mmap(target_address, view_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                         mapping_, file_offset);
+#endif
     if (result == MAP_FAILED || result != target_address) {
       int err = errno;
       REXSYS_ERROR(

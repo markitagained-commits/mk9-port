@@ -22,7 +22,15 @@ set(REXSDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../sdk" CACHE PATH "Path to the ReXG
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/rexglue.cmake")
     message(FATAL_ERROR "app/generated/rexglue.cmake is missing: run tools/codegen.sh first")
 endif()
+if(IOS)
+    # ios-port: the UIKit / Metal / MetalFX glue is Objective-C++ (ARC).
+    enable_language(OBJC OBJCXX)
+    set(REXGLUE_RECOMP_DEBUG_INFO "none" CACHE STRING "" FORCE)
+endif()
 include(generated/rexglue.cmake)
+if(IOS)
+    add_compile_options($<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc> $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+endif()
 
 # The build re-runs the generator by itself whenever an input in codegen.d changes (manifest, toml, xex, the generator
 # binary). That rewrites app/generated and would silently drop the codegen flavour's post-codegen steps (no-volatile
@@ -90,7 +98,7 @@ set(MK9_SOURCES
 if(NOT REXGLUE_PLATFORM_SWITCH)
     # Switch profiler counters the native renderer calls (no-ops on PC).
     list(APPEND MK9_SOURCES src/me/me_pc_stubs.cpp)
-    if(NOT ANDROID)
+    if(NOT ANDROID AND NOT IOS)
         # Sampling CPU profiler for PC tests (from nfsmw-nx via banjo-nx and sa2-nx).
         list(APPEND MK9_SOURCES src/profiler/sa2_cpu_profile_pc.cpp)
     endif()
@@ -98,6 +106,10 @@ endif()
 if(ANDROID)
     # android-port: low / medium / high quality presets picked from the phone (mk9_quality_preset).
     list(APPEND MK9_SOURCES src/mk9_android_presets.cpp src/mk9_android_jni.cpp)
+endif()
+if(IOS)
+    # ios-port (2026-11-30): game-file import from the Files app, Documents data folder, launch screen hooks.
+    list(APPEND MK9_SOURCES src/ios/mk9_ios_app.mm)
 endif()
 
 # Diagnostic builds only (temporary hooks generated under out/diag): extra sources, empty by default.
@@ -111,6 +123,9 @@ if(WIN32)
 elseif(ANDROID)
     # android-port: SDLActivity loads libmain.so and calls SDL_main (sdk/cmake/rexglue_android.cmake).
     add_library(mk9 SHARED ${MK9_SOURCES})
+elseif(IOS)
+    # ios-port: an .app bundle (sdk/cmake/rexglue_ios.cmake); SDL's UIApplicationMain calls SDL_main.
+    add_executable(mk9 MACOSX_BUNDLE ${MK9_SOURCES})
 else()
     add_executable(mk9 ${MK9_SOURCES})
 endif()
@@ -163,6 +178,13 @@ foreach(_shader sa2_edram_7e3_to_rgba8 sa2_edram_rgba8_to_7e3 sa2_edram_16f_to_1
         set(_target_flags --target-env vulkan1.2)
         set(_output "${SA2_GENERATED_SHADER_DIR}/${_shader}_generated.inc")
     endif()
+    if(SA2_PREBUILT_SHADER_DIR)
+        # ios-port (2026-11-30): SPIR-V headers from another build of the same sources (no host glslang needed).
+        get_filename_component(_name "${_output}" NAME)
+        configure_file("${SA2_PREBUILT_SHADER_DIR}/${_name}" "${_output}" COPYONLY)
+        list(APPEND SA2_EDRAM_SHADER_INCLUDES "${_output}")
+        continue()
+    endif()
     add_custom_command(OUTPUT "${_output}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${SA2_GENERATED_SHADER_DIR}"
         COMMAND "${SA2_GLSLANG_VALIDATOR}" -V ${_target_flags} -x -o "${_output}" "${_source}"
@@ -185,7 +207,7 @@ target_include_directories(mk9 PRIVATE
 # GPU plugin's private symbols cannot satisfy application-side use.
 # Not on Android: there rexgpu-xenos is linked whole and statically into libmain.so (rexglue_android.cmake), so it
 # already defines these and a second copy is a duplicate-symbol link error.
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT IOS)
   target_sources(mk9 PRIVATE
       "${REXSDK_DIR}/src/graphics/register_file.cpp"
       "${REXSDK_DIR}/src/graphics/format/ucode.cpp"
@@ -206,7 +228,7 @@ set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/me/native/sa2_native_draws.
              INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/plume")
 
 # Settings template next to the executable, only when there is none yet (the copy there is the user's to edit).
-if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID)  # the Switch and Android write their mk9.toml themselves (DefaultConfigFile)
+if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID AND NOT IOS)  # the Switch and Android write their mk9.toml themselves (DefaultConfigFile)
     add_custom_command(TARGET mk9 POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/mk9.toml -DDST=$<TARGET_FILE_DIR:mk9>/mk9.toml
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
@@ -323,6 +345,41 @@ if(ANDROID)
     target_compile_options(mk9 PRIVATE -ffunction-sections -fdata-sections)
 endif()
 
+# --- iOS (arm64, iPhone XR / A12 and newer) -------------------------------------------------------------------
+# ios-port (2026-11-30), docs/ios.md. Built like Android: one executable with the runtime linked whole (MoltenVK
+# static, no loader), fixed settings compiled in, the player's mk9.toml written in Documents on first start.
+if(IOS)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk9_ios_defaults.toml" MK9_BUILTIN_CONFIG)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk9_ios.toml" MK9_PLAYER_CONFIG)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mk9_game_files.txt")
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk9_game_files.txt" MK9_GAME_FILES)
+    else()
+        set(MK9_GAME_FILES "")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/mk9_ios_defaults.toml" "${CMAKE_CURRENT_SOURCE_DIR}/mk9_ios.toml")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/mk9_builtin_config.h.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/builtin_config/mk9_builtin_config.h" @ONLY)
+    target_include_directories(mk9 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/builtin_config")
+    target_compile_definitions(mk9 PRIVATE MK9_BUILTIN_CONFIG=1 XXH_FORCE_MEMORY_ACCESS=0)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/mk9_register.cpp" APPEND PROPERTY
+                 COMPILE_OPTIONS -O1)
+    # Generated game code at -O2 (as the Android tester builds); no LTO (CI time), dead code stripped at link.
+    if(TARGET mk9_recomp)
+        target_compile_options(mk9_recomp PRIVATE -O2)
+    endif()
+    target_compile_options(mk9 PRIVATE -ffunction-sections -fdata-sections)
+    set(MK9_IOS_BUNDLE_ID "com.markita.mk9" CACHE STRING "iOS bundle identifier")
+    set(MK9_IOS_BUILD_NUMBER "1" CACHE STRING "CFBundleVersion")
+    set_target_properties(mk9 PROPERTIES
+        OUTPUT_NAME "MK9"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "${MK9_IOS_BUNDLE_ID}"
+        MACOSX_BUNDLE_BUNDLE_NAME "MK9"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${MK9_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${MK9_IOS_BUILD_NUMBER}")
+endif()
+
 # mk9-nx (2026-10-20): Renut's Direct3D-level renderer (reNut by masterspike52, through banjo-nx and sa2-nx 1.0.3;
 # docs/mk9-renut-census.md): no PM4 ring and no EDRAM model, plume's deko3d back end on the Switch. Chosen at boot with
 # sa2_renderer = "renut" (the renderer keeps sa2-nx's key names, as src/me keeps its own).
@@ -334,6 +391,15 @@ endif()
 # android-port (2026-11-29, owner's "fast optimisation route"): the engine, renderer and runtime at -O3 tuned for
 # Cortex-A78-class cores (-march stays armv8-a: runs on every arm64 phone). The generated game code (mk9_recomp) keeps
 # its own flags, so its ~250 objects are not rebuilt. Target options come after CMAKE_CXX_FLAGS_RELEASE's -O2.
+if(IOS)
+    # ios-port: the same -O3 engine as Android, tuned for Apple's cores (A12 = Vortex/Tempest; -mcpu stays generic
+    # armv8.3 so every arm64 iPhone runs it).
+    foreach(target mk9 mk9_renut_gpu plume rexcore rexruntime rexui rexgpu-xenos rexfilesystem rexinput rexaudio)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE -O3)
+        endif()
+    endforeach()
+endif()
 if(ANDROID)
     option(MK9_ANDROID_ENGINE_O3 "Engine / renderer / runtime at -O3 -mtune=cortex-a78 (Android)" ON)
     if(MK9_ANDROID_ENGINE_O3)

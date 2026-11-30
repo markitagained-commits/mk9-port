@@ -105,6 +105,27 @@ elseif(ANDROID)
         system_android.cpp            # API level, ASharedMemory/ThreadSetName loaders
         threading_posix.cpp
     )
+elseif(IOS)
+    # ios-port (2026-11-30): Darwin's POSIX layer, with the aarch64 assembly fiber switch (iOS deprecates ucontext)
+    # and mach memory entries instead of POSIX shm (blocked by the app sandbox) inside memory_posix.cpp.
+    target_sources(rexcore PRIVATE
+        atomic_posix.cpp
+        clock_posix.cpp
+        dbg_posix.cpp
+        dynlib_posix.cpp
+        exception_handler_posix.cpp
+        filesystem_posix.cpp
+        fiber_switch.cpp
+        mapped_memory_posix.cpp
+        math_gcc.cpp
+        memory_posix.cpp
+        platform/console_posix.cpp
+        platform/env_posix.cpp
+        seh_posix.cpp
+        socket_posix.cpp
+        system_posix.cpp
+        threading_posix.cpp
+    )
 elseif(UNIX)
     # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
     # is selected inside them with #if defined(__APPLE__).

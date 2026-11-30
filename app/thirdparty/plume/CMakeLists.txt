@@ -70,7 +70,13 @@ set(PLUME_SOURCES
 )
 
 # Platform-specific files
-if(APPLE)
+if(IOS)
+    # ios-port: Vulkan (MoltenVK) only; UIKit window wrapper.
+    list(APPEND PLUME_SOURCES
+        plume_apple_ios.mm
+        plume_apple.h
+    )
+elseif(APPLE)
     list(APPEND PLUME_SOURCES
         plume_metal.cpp
         plume_metal.h

@@ -89,7 +89,7 @@ endif()
 
 # sa2-nx: the shader steps run Python (the early alpha pass, and the host shaders' deko3d blobs on the Switch build):
 # found here too, as the Switch configure has no generator target that would find it first.
-if(ANDROID)
+if(ANDROID OR IOS)  # ios-port: the same supplied cache
     # android-port: Renut on plume's Vulkan back end. XenosRecomp (the shader translator) runs on the host, so an NDK
     # tree cannot build it as the PC tree does: it takes the PC tree's translated shader cache, as the Switch build
     # takes its own from a PC build (docs/android.md, "Shaders"). That cache is made from the player's disc.

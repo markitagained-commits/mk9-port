@@ -28,7 +28,8 @@
 
 REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH || REX_PLATFORM_IOS
+// ios-port: MoltenVK is linked statically into the iOS app the same way (no loader, no dlopen of a framework).
 // NVK for Horizon is linked statically (Mesa's libvulkan.a) and exports the
 // entry points directly. api.h defines VK_NO_PROTOTYPES, so they have to be
 // declared by hand.
@@ -37,7 +38,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
 VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance,
                                              const VkAllocationCallbacks* pAllocator);
 }
-#endif  // REX_PLATFORM_SWITCH
+#endif  // REX_PLATFORM_SWITCH || REX_PLATFORM_IOS
 
 namespace rex {
 namespace ui {
@@ -57,7 +58,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
 
   bool functions_loaded = true;
   bool loader_loaded = false;
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_SWITCH || REX_PLATFORM_IOS
+  // There is no loader to open: the driver (NVK on Switch, MoltenVK on iOS) is inside the executable. The entry
+  // functions are taken directly. Verified on the Switch: vkCreateInstance called this way returns VK_SUCCESS.
+  ifn.vkGetInstanceProcAddr = &::vkGetInstanceProcAddr;
+  ifn.vkDestroyInstance = &::vkDestroyInstance;
+  loader_loaded = true;
+#elif REX_PLATFORM_MAC
   const MacOSVulkanRuntimePaths macos_runtime_paths = DetectMacOSVulkanRuntimePaths();
   ConfigureMacOSVulkanEnvironment(macos_runtime_paths);
 
@@ -86,13 +93,6 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     }
     return nullptr;
   }
-#elif REX_PLATFORM_SWITCH
-  // There is no loader to open: NVK is inside the executable, and there is no
-  // dlopen in an NRO either. The entry functions are taken directly. Verified on
-  // the console: vkCreateInstance called this way returns VK_SUCCESS on the GM20B.
-  ifn.vkGetInstanceProcAddr = &::vkGetInstanceProcAddr;
-  ifn.vkDestroyInstance = &::vkDestroyInstance;
-  loader_loaded = true;
 #else
   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
   if (!loader_loaded) {
@@ -101,13 +101,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
   }
 #endif
 
-#if !REX_PLATFORM_SWITCH
+#if !REX_PLATFORM_SWITCH && !REX_PLATFORM_IOS
 #define XE_VULKAN_LOAD_LOADER_FUNCTION(name) \
   functions_loaded &= (ifn.name = vulkan_instance->loader_.GetSymbol<PFN_##name>(#name)) != nullptr;
   XE_VULKAN_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
   XE_VULKAN_LOAD_LOADER_FUNCTION(vkDestroyInstance);
 #undef XE_VULKAN_LOAD_LOADER_FUNCTION
-#endif  // !REX_PLATFORM_SWITCH
+#endif  // !REX_PLATFORM_SWITCH && !REX_PLATFORM_IOS
   if (!functions_loaded) {
     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
     return nullptr;

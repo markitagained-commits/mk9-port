@@ -19,9 +19,22 @@
 
 #include <fcntl.h>
 
+#include <rex/platform.h>
+
 #if REX_PLATFORM_MAC
 #include <mach/mach.h>
+#if REX_PLATFORM_IOS
+// ios-port (2026-11-30): the iOS SDK has no mach_vm.h ("unsupported"); vm_* take the same 64-bit addresses on arm64.
+#include <mach/vm_map.h>
+using rex_vm_address_t = vm_address_t;
+using rex_vm_size_t = vm_size_t;
+#define rex_vm_region vm_region_64
+#else
 #include <mach/mach_vm.h>
+using rex_vm_address_t = mach_vm_address_t;
+using rex_vm_size_t = mach_vm_size_t;
+#define rex_vm_region mach_vm_region
+#endif
 #include <mach/vm_region.h>
 #endif  // REX_PLATFORM_MAC
 
@@ -374,24 +387,24 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
 
 bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
 #if REX_PLATFORM_MAC
-  mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(base_address);
-  mach_vm_size_t region_size = 0;
+  rex_vm_address_t address = reinterpret_cast<rex_vm_address_t>(base_address);
+  rex_vm_size_t region_size = 0;
   vm_region_basic_info_data_64_t info;
   mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
   mach_port_t object_name;
 
   kern_return_t kr =
-      mach_vm_region(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
+      rex_vm_region(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
                      reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
   if (kr != KERN_SUCCESS) {
     return false;
   }
-  if (address > reinterpret_cast<mach_vm_address_t>(base_address)) {
+  if (address > reinterpret_cast<rex_vm_address_t>(base_address)) {
     return false;
   }
 
   length = static_cast<size_t>((address + region_size) -
-                               reinterpret_cast<mach_vm_address_t>(base_address));
+                               reinterpret_cast<rex_vm_address_t>(base_address));
 
   if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
       (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
@@ -430,7 +443,24 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
 
 FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
                                           PageAccess access, bool commit) {
-#if REX_PLATFORM_ANDROID
+#if REX_PLATFORM_IOS
+  // ios-port (2026-11-30): the app sandbox refuses POSIX shm_open. A named mach memory entry (zero-filled on demand,
+  // like an anonymous mapping) is the shared backing instead; each guest view maps it with vm_map at an offset, so
+  // the views alias the same pages as with a shared fd (Dolphin's Darwin memory arena does the same on iOS).
+  (void)path;
+  (void)access;
+  (void)commit;
+  memory_object_size_t size = length;
+  mach_port_t entry = MACH_PORT_NULL;
+  kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &size, 0,
+                                               MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry,
+                                               MACH_PORT_NULL);
+  if (kr != KERN_SUCCESS || size < length) {
+    REXSYS_ERROR("mach_make_memory_entry_64(0x{:X}) failed: {}", length, kr);
+    return kFileMappingHandleInvalid;
+  }
+  return static_cast<FileMappingHandle>(entry);
+#elif REX_PLATFORM_ANDROID
   // TODO(Triang3l): Check if memfd can be used instead on API 30+.
   if (android_ASharedMemory_create_) {
     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
@@ -487,6 +517,11 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
 }
 
 void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
+#if REX_PLATFORM_IOS
+  (void)path;
+  mach_port_deallocate(mach_task_self(), static_cast<mach_port_t>(handle));
+  return;
+#endif
   close(static_cast<int>(handle));
 #if !REX_PLATFORM_ANDROID
   auto full_path = MakeShmName(path);
@@ -501,6 +536,36 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
   if (file_offset % page != 0) {
     return nullptr;
   }
+
+#if REX_PLATFORM_IOS
+  {
+    vm_address_t address = reinterpret_cast<vm_address_t>(base_address);
+    const int vm_flags = base_address ? (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) : VM_FLAGS_ANYWHERE;
+    vm_prot_t prot = VM_PROT_NONE;
+    switch (access) {
+      case PageAccess::kReadOnly:
+        prot = VM_PROT_READ;
+        break;
+      case PageAccess::kReadWrite:
+        prot = VM_PROT_READ | VM_PROT_WRITE;
+        break;
+      default:
+        prot = VM_PROT_READ | VM_PROT_WRITE;
+        break;
+    }
+    kern_return_t kr = vm_map(mach_task_self(), &address, length, 0, vm_flags,
+                              static_cast<mem_entry_name_port_t>(handle), static_cast<memory_object_offset_t>(file_offset),
+                              FALSE, prot, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+      return nullptr;
+    }
+    if (base_address && reinterpret_cast<void*>(address) != base_address) {
+      vm_deallocate(mach_task_self(), address, length);
+      return nullptr;
+    }
+    return reinterpret_cast<void*>(address);
+  }
+#endif
 
   int flags = MAP_SHARED;
 

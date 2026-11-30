@@ -23,7 +23,7 @@ set(RENUT_SHADER_CAPTURE_DIR "${CMAKE_BINARY_DIR}/shader_capture" CACHE PATH
 
 # tools/dump_shaders.py, which runs when there are no dumped shaders yet
 # (renut_xenos_shader_cache), needs Python 3 with the xxhash module.
-if(NOT EXISTS "${RENUT_SHADER_DUMP_DIR}")
+if(NOT EXISTS "${RENUT_SHADER_DUMP_DIR}" AND NOT IOS)  # ios-port: the shader cache is supplied
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import xxhash"
                     RESULT_VARIABLE renut_xxhash_missing OUTPUT_QUIET ERROR_QUIET)
@@ -102,6 +102,13 @@ function(renut_host_shader TARGET STEM PROFILE)
             endif()
         endif()
         set(out "${RENUT_GPU_GEN_DIR}/host_shaders/${STEM}.${fmt}.h")
+        # ios-port (2026-11-30): a host without DXC (the macOS CI runner) takes the headers another build produced
+        # from the same .hlsl (RENUT_PREBUILT_HOST_SHADERS_DIR, e.g. out/android/renut_gpu/host_shaders).
+        if(RENUT_PREBUILT_HOST_SHADERS_DIR)
+            configure_file("${RENUT_PREBUILT_HOST_SHADERS_DIR}/${STEM}.${fmt}.h" "${out}" COPYONLY)
+            target_sources(${TARGET} PRIVATE "${out}")
+            continue()
+        endif()
         add_custom_command(
             OUTPUT "${out}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${RENUT_GPU_GEN_DIR}/host_shaders"
@@ -252,6 +259,8 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/backend/gpu_profile.cpp
         ${RENUT_GPU_DIR}/backend/memory_report.cpp
         ${RENUT_GPU_DIR}/backend/native_window.cpp
+        $<$<BOOL:${IOS}>:${RENUT_GPU_DIR}/backend/native_window_ios.mm>
+        $<$<BOOL:${IOS}>:${RENUT_GPU_DIR}/backend/metalfx_ios.mm>
         ${RENUT_GPU_DIR}/backend/present.cpp
         ${RENUT_GPU_DIR}/backend/queued.cpp
         ${RENUT_GPU_DIR}/backend/render_thread.cpp
@@ -326,7 +335,7 @@ function(renut_gpu_setup TARGET)
     # every ImGui symbol. The console uses the SDK's copy, and Renut's overlay is not started there (app_integration).
     # android-port: not on Android either. rexruntime is linked whole and statically into libmain.so there, so its
     # ImGui is already defined; the overlay is not started on Android (app_integration), as on the Switch.
-    if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID)
+    if(NOT REXGLUE_PLATFORM_SWITCH AND NOT ANDROID AND NOT IOS)
         target_sources(${TARGET} PRIVATE ${renut_imgui_sources})
         set_source_files_properties(${renut_imgui_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     endif()

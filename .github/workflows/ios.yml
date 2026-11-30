@@ -1,0 +1,206 @@
+name: ios
+
+# ios-port (2026-11-30): unsigned iPhone IPA (arm64, iOS 15+) for sideloading (AltStore / Sideloadly / TrollStore).
+# Manual runs only, in the private build repository: the generated game code and shader caches come from the private
+# release "ios-inputs" (gen.tar.zst, extra.tar.zst); nothing game-derived is in git. Build layout follows the owner's
+# Theft4-MetalFX build-ipa.yml (Xcode selection, disk cleanup, cached static MoltenVK for iPhoneOS from XeniOS).
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label
+        default: macos-15
+        required: false
+      publish:
+        description: Upload the IPA to a release of this (private) repository
+        type: boolean
+        default: true
+      build_number:
+        description: CFBundleVersion
+        default: '1'
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios
+  cancel-in-progress: true
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  XENIOS_BRANCH: xenios
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 6G
+  CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+  CCACHE_COMPRESS: '1'
+
+jobs:
+  ipa:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 340
+    steps:
+      - name: Private repository only
+        run: |
+          p=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)
+          echo "private=$p"
+          [ "$p" = "true" ] || { echo "::error::refusing to run: $GITHUB_REPOSITORY is not private"; exit 1; }
+
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes || true
+          xcrun simctl delete all || true
+          sudo rm -rf ~/Library/Developer/CoreSimulator ~/Library/Android /usr/local/share/dotnet || true
+          df -h /
+
+      - name: Select Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode_16*.app /Applications/Xcode_26*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          [ -z "$xcode" ] && xcode="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version
+          brew install ninja ccache zstd > /dev/null 2>&1 || true
+          cmake --version | head -1; ninja --version; ccache --version | head -1
+          sysctl -n hw.ncpu hw.memsize
+
+      - name: Third-party sources (cached)
+        id: tp
+        uses: actions/cache/restore@v4
+        with:
+          path: sdk/thirdparty
+          key: ios-thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py', 'sdk/thirdparty/CMakeLists.txt') }}
+      - name: Fetch third-party sources
+        if: steps.tp.outputs.cache-hit != 'true'
+        run: |
+          ok=0
+          for i in 1 2 3; do python3 tools/fetch_thirdparty.py > fetch.log 2>&1 && { ok=1; break; }; tail -5 fetch.log; sleep $((i * 20)); done
+          [ "$ok" = 1 ]
+          tail -3 fetch.log
+      - name: Save third-party sources
+        if: steps.tp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: sdk/thirdparty
+          key: ios-thirdparty-v1-${{ hashFiles('tools/fetch_thirdparty.py', 'sdk/thirdparty/CMakeLists.txt') }}
+      - run: git checkout -- sdk/thirdparty
+
+      - name: Restore MoltenVK libs
+        id: mvk
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ios-libs
+          key: mvk-ios15-${{ env.XENIOS_BRANCH }}-${{ hashFiles('ci/moltenvk-ios/CMakeLists.txt') }}
+      - name: Build iPhoneOS MoltenVK / SPIR-V archives
+        if: steps.mvk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$XENIOS_BRANCH" https://github.com/xenios-jp/XeniOS.git "$RUNNER_TEMP/XeniOS"
+          cd "$RUNNER_TEMP/XeniOS"
+          git submodule update --init --depth 1 third_party/MoltenVK third_party/SPIRV-Cross \
+            third_party/SPIRV-Tools third_party/SPIRV-Headers third_party/Vulkan-Headers third_party/cereal
+          git -C third_party/MoltenVK log -1 --format='MoltenVK %h %cd'
+          cmake -S "$GITHUB_WORKSPACE/ci/moltenvk-ios" -B "$RUNNER_TEMP/mvk-build" -G Ninja \
+            -DTP="$RUNNER_TEMP/XeniOS/third_party" \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/mvk-build" --target mvk_ios_libs --parallel "$(sysctl -n hw.ncpu)"
+          libdir="$RUNNER_TEMP/ios-libs"; mkdir -p "$libdir"; b="$RUNNER_TEMP/mvk-build"
+          cp "$(find "$b" -name libMoltenVK.a | head -1)" "$libdir/libMoltenVK.a"
+          cp "$(find "$b" -name libMoltenVK_Common.a | head -1)" "$libdir/libMoltenVK_Common.a"
+          cp "$(find "$b" -name libMoltenVK_ShaderConverter.a | head -1)" "$libdir/libMoltenVK_ShaderConverter.a"
+          cp "$(find "$b" -name libspirv-cross.a | head -1)" "$libdir/libspirv-cross.a"
+          spvt="$(find "$b" -name 'libSPIRV-Tools.a' | head -1)"; [ -z "$spvt" ] && spvt="$(find "$b" -name 'libSPIRV-Tools-static.a' | head -1)"
+          cp "$spvt" "$libdir/libSPIRV-Tools.a"
+          ls -la "$libdir"
+          rm -rf "$b" "$RUNNER_TEMP/XeniOS"
+      - name: Save MoltenVK libs
+        if: steps.mvk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ios-libs
+          key: mvk-ios15-${{ env.XENIOS_BRANCH }}-${{ hashFiles('ci/moltenvk-ios/CMakeLists.txt') }}
+
+      - name: Private inputs (generated code, shader caches)
+        run: |
+          gh release download ios-inputs -R "$GITHUB_REPOSITORY" -p gen.tar.zst -p extra.tar.zst -p SHA256SUMS -D "$RUNNER_TEMP/in"
+          (cd "$RUNNER_TEMP/in" && shasum -a 256 -c SHA256SUMS)
+          zstd -dc "$RUNNER_TEMP/in/gen.tar.zst" | tar -x -C app
+          mkdir -p "$RUNNER_TEMP/extra" && zstd -dc "$RUNNER_TEMP/in/extra.tar.zst" | tar -x -C "$RUNNER_TEMP/extra"
+          cp "$RUNNER_TEMP/extra/mk9_game_files.txt" app/mk9_game_files.txt
+          rm -rf "$RUNNER_TEMP/in"
+          du -sh app/generated "$RUNNER_TEMP/extra"
+
+      - name: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ios-ccache-v1-${{ github.sha }}
+          restore-keys: ios-ccache-v1-
+
+      - name: Configure
+        run: |
+          x="$RUNNER_TEMP/extra"
+          cmake -S app -B out/ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_USE_VULKAN=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
+            -DREXGLUE_MOLTENVK_IOS_LIB_DIR="$RUNNER_TEMP/ios-libs" \
+            -DMK9_ANDROID_RENUT_SHADER_CACHE_CPP="$x/cache/shader_cache.cpp" \
+            -DRENUT_PREBUILT_HOST_SHADERS_DIR="$x/prebuilt/host_shaders" \
+            -DSA2_PREBUILT_SHADER_DIR="$x/prebuilt/generated-shaders" \
+            -DSA2_GLSLANG_VALIDATOR=/usr/bin/true -DRENUT_SHADER_DUMP_DIR="$x/prebuilt" \
+            -DMK9_IOS_BUILD_NUMBER="${{ inputs.build_number || '1' }}" > cfg.log 2>&1 || { tail -60 cfg.log; exit 1; }
+          tail -5 cfg.log
+
+      - name: Build (engine first, then the game code)
+        run: |
+          ccache -z > /dev/null
+          cd out/ios
+          objs=$(ninja -t query MK9.app/MK9 | grep '\.o$' | grep -v mk9_recomp | sed 's/^ *//')
+          ninja -k 0 -j "$(sysctl -n hw.ncpu)" $objs > ../../engine.log 2>&1 || { grep -B2 -A12 'error:' ../../engine.log | head -200; echo "::error::engine compile failed"; exit 1; }
+          ninja -j "$(sysctl -n hw.ncpu)" MK9 > ../../game.log 2>&1 || { grep -B2 -A12 -E 'error:|ld: |Undefined symbols' ../../game.log | head -250; tail -40 ../../game.log; exit 1; }
+          ccache -s | head -12
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ios-ccache-v1-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Package unsigned IPA
+        run: |
+          app="$(find out/ios sdk/out -maxdepth 3 -name 'MK9.app' -type d | head -1)"
+          test -n "$app"
+          mkdir -p ipa/Payload
+          cp -R "$app" ipa/Payload/
+          strip -x ipa/Payload/MK9.app/MK9
+          # Ad-hoc signature carrying the entitlements (TrollStore keeps them; AltStore / Sideloadly re-sign).
+          codesign -f -s - --entitlements app/ios/MK9.entitlements ipa/Payload/MK9.app
+          codesign -d --entitlements - ipa/Payload/MK9.app || true
+          plutil -p ipa/Payload/MK9.app/Info.plist | head -40
+          (cd ipa && zip -qry ../app-ios.ipa Payload)
+          ls -la app-ios.ipa; shasum -a 256 app-ios.ipa
+          otool -L ipa/Payload/MK9.app/MK9 | head -30
+          lipo -info ipa/Payload/MK9.app/MK9
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: app-ios.ipa
+          compression-level: 0
+
+      - name: Release (private repository)
+        if: ${{ inputs.publish }}
+        run: |
+          p=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)
+          [ "$p" = "true" ] || { echo "::error::not private, not uploading"; exit 1; }
+          tag="ios-$(date -u +%Y%m%d)-r${{ github.run_number }}"
+          gh release create "$tag" app-ios.ipa -R "$GITHUB_REPOSITORY" --target "${{ github.sha }}" \
+            --title "$tag" --notes "Unsigned iOS build (arm64, iOS 15+). Run ${{ github.run_id }}." --prerelease
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json url,assets -q '.url, (.assets[] | .url)'

@@ -1090,6 +1090,39 @@ bool Video::EnsureCommandListLocked() {
   return true;
 }
 
+bool Video::SubmitPartLocked() {
+  auto &s = State();
+  if (!s.list_open)
+    return false;
+  const uint32_t cur = s.frame;
+  if (s.kick_lists_used[cur] >= VideoState::kKickLists)
+    return false;
+  std::unique_ptr<plume::RenderCommandList> &next = s.kick_lists[cur][s.kick_lists_used[cur]];
+  if (!next) {
+    next = s.queue->createCommandList();
+    if (!next)
+      return false;
+  }
+  detail::FinishRecordingLocked(s);
+  detail::EndListTiming(s, false);
+  banjo::renut_gpu::record::Drain();
+  plume::RenderCommandList *current = detail::SlotList(s, cur);
+  current->end();
+  detail::PublishAll(s, cur);
+  const plume::RenderCommandList *lists[] = {s.pending_list ? s.pending_list : current, current};
+  const uint32_t count = s.pending_list ? 2 : 1;
+  s.pending_list = nullptr;
+  s.queue->executeCommandLists(lists, count, nullptr, 0, nullptr, 0, nullptr);
+  ++s.kick_lists_used[cur];
+  s.slot_list[cur] = next.get();
+  s.command_list = banjo::renut_gpu::record::Wrap(next.get());
+  s.command_list->begin();
+  s.list_draws = 0;
+  ++s.list_generation;
+  detail::BeginListTiming(s);
+  return true;
+}
+
 void Video::NoteDrawLocked() {
   ++State().list_draws;
 }

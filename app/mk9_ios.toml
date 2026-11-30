@@ -1,0 +1,32 @@
+# Mortal Kombat Komplete Edition settings, read at start. This file lives in the app's Documents folder (Files app >
+# On My iPhone > MK9 > mk9.toml), next to game_root/ (your extracted disc), logs/ and cache/.
+
+# Render resolution (next start): 360p, 480p, 540p (default on iPhone XR), 680p, 720p. Always paced at 60 fps.
+# renut_resolution = "540p"
+# GPU memory budget for textures in MB (lower = less RAM; the XR has 3 GB).
+# mk9_gpu_memory_budget_mb = 256
+
+# Upscaler for the final picture: metalfx (Apple MetalFX spatial upscaling, used only where the GPU supports it;
+# otherwise plain bilinear), bilinear.
+ios_upscaler = "metalfx"
+
+# Anti-aliasing: 0 = off, 2 = 2x, 4 = 4x. Smoother edges, more GPU work.
+sa2_msaa = 0
+# true: a frame that misses 60 fps is shown as soon as it is ready instead of dropping to 30.
+sa2_vsync_relaxed = true
+# Face buttons by position, as on an Xbox pad (bottom = A). false = by letter.
+input_xbox_layout = true
+
+# Screen: fit = whole 16:9 picture, aspect-correct, centred clear of the camera cut-out (black side bars on long
+# phones, bars top/bottom on tablets); stretch = fill the screen (distorted); zoom = fill the screen, cropping
+# the top and bottom.
+display_mode = "fit"
+
+# On-screen pad: auto (hidden while a controller is connected), on, off. The stick floats: put your left thumb
+# anywhere on the left side of the screen. Opacity in percent, size in percent of the built-in layout.
+touch_controls = "auto"
+touch_controls_opacity = 45
+touch_controls_scale = 100
+# Stick dead zone (percent of its radius) and the extra width of the diagonals (degrees) for down-forward/back.
+touch_controls_stick_deadzone = 15
+touch_controls_diagonal_bias = 6

@@ -14,6 +14,14 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+// ios-port (2026-11-30): MoltenVK linked statically into the app (no loader), as NVK is on the Switch.
+#define PLUME_IOS 1
+#endif
+#endif
+
 #if defined(__SWITCH__)
 #ifndef VK_USE_PLATFORM_VI_NN
 #define VK_USE_PLATFORM_VI_NN
@@ -33,7 +41,7 @@
 // For VK_KHR_portability_subset
 #define VK_ENABLE_BETA_EXTENSIONS
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) || defined(PLUME_IOS)
 #include "plume_volk_names.h"
 #endif
 #include <volk.h>

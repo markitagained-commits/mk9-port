@@ -82,6 +82,12 @@ function(rexglue_configure_target target_name)
         rexglue_switch_configure_target(${target_name} ${ARGN})
         return()
     endif()
+    if(IOS)
+        # ios-port: one .app executable with everything static: see cmake/rexglue_ios.cmake.
+        include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_ios.cmake")
+        rexglue_ios_configure_target(${target_name} ${ARGN})
+        return()
+    endif()
     if(ANDROID)
         # One libmain.so for SDLActivity: see cmake/rexglue_android.cmake.
         include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_android.cmake")

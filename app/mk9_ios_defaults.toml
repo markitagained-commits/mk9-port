@@ -1,0 +1,36 @@
+# Mortal Kombat Komplete Edition, iOS build: fixed settings compiled into the app (src/mk9_app.h BuiltInConfig),
+# applied before the player's mk9.toml in the app's Documents folder (Files app > On My iPhone > MK9), which may still
+# override any of them key by key.
+#
+# ios-port (2026-11-30): the Android defaults (mk9_android_defaults.toml) on MoltenVK. Tuned for the iPhone XR
+# (A12, 3 GB RAM, 1792x828): 540p render, low GPU memory budget, 60 fps pacing (MK9's logic is 60 Hz).
+
+sa2_renderer_native = true
+sa2_renderer = "renut"
+renut_gpu_backend = "vulkan"
+sa2_renut_gamma_ramp = false
+sa2_shader_misses = ""
+
+log_level = "warn"
+log_to_file = true
+
+sa2_cpu_enhancements = true
+sa2_noncpu_enhancements = true
+
+asset_pack_build = false
+sa2_gpu_marks_categories = false
+
+usf4_deferred_async_submit = true
+usf4_deferred_slots_log2 = 12
+sa2_native_deferred_recording_naps = 0
+kernel_critsec_spin = 1024
+
+banjo_renut_pipeline_cache = true
+touch_controls = "auto"
+banjo_deko3d_alpha_spec = true
+
+# 3 GB RAM (iOS kills an app at roughly 1.8-2 GB on the XR): the Android "low720" tier's numbers.
+renut_resolution = "540p"
+mk9_fps_cap = 60
+mk9_gpu_memory_budget_mb = 256
+banjo_renut_textures_reserve_mb = 96

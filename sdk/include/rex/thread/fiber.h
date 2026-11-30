@@ -18,7 +18,7 @@
 // both. Horizon has no <ucontext.h>, and bionic declares no getcontext,
 // makecontext or swapcontext, so both use the AAPCS64 assembly switch
 // (fiber_switch.cpp).
-#if REX_PLATFORM_SWITCH || REX_PLATFORM_ANDROID
+#if REX_PLATFORM_SWITCH || REX_PLATFORM_ANDROID || REX_PLATFORM_IOS
 #define REX_FIBER_AARCH64_ASM 1
 #else
 #define REX_FIBER_AARCH64_ASM 0

@@ -48,7 +48,7 @@ set(REXSYSTEM_SOURCES
     xex_module.cpp
 )
 
-if(REXGLUE_PLATFORM_SWITCH OR ANDROID)  # android-port: one libmain.so, like the NRO
+if(REXGLUE_PLATFORM_SWITCH OR ANDROID OR IOS)  # android-port / ios-port: one libmain.so, like the NRO
     # A NRO is a single static executable: no shared libraries, no dlopen.
     # rexglue_switch_configure_target links it whole into the title.
     add_library(rexruntime STATIC ${REXSYSTEM_SOURCES})

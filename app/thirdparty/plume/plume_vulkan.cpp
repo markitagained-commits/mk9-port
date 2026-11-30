@@ -31,6 +31,11 @@ extern "C" {
     VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion);
 }
 #endif
+#if defined(PLUME_IOS)
+extern "C" {
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+}
+#endif
 
 #if DLSS_ENABLED
 #   include "render/plume_dlss.h"
@@ -442,6 +447,10 @@ namespace plume {
         VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
         // Vulkan spec requires this to be enabled if supported by the driver.
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
+#   if defined(__APPLE__)
+        // ios-port (2026-11-30): MoltenVK's MTLTexture / MTLCommandQueue export, for MetalFX on the final picture.
+        VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
+#   endif
     };
 
     // Common functions.
@@ -2631,7 +2640,12 @@ namespace plume {
         assert(desc.renderWindow.window != 0);
         assert(desc.renderWindow.view != 0);
         // Creates a wrapper around the window for storing and fetching sizes.
+#   if defined(PLUME_IOS)
+        // ios-port: the wrapper reads the drawable size from the CAMetalLayer.
+        this->windowWrapper = std::make_unique<CocoaWindow>(desc.renderWindow.view);
+#   else
         this->windowWrapper = std::make_unique<CocoaWindow>(desc.renderWindow.window);
+#   endif
         
         VkMetalSurfaceCreateInfoEXT surfaceCreateInfo = {};
         surfaceCreateInfo.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
@@ -6362,6 +6376,14 @@ namespace plume {
         // no instance (isValid() false, CreateVulkanInterface returns null).
         if (vkCreateInstance == nullptr || vkEnumerateInstanceExtensionProperties == nullptr) {
             fprintf(stderr, "plume: no Vulkan driver (vkCreateInstance not found).\n");
+            return;
+        }
+        VkResult res = VK_SUCCESS;
+#elif defined(PLUME_IOS)
+        // ios-port: MoltenVK is inside the executable; its ICD entry point resolves every Vulkan function.
+        volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(&vk_icdGetInstanceProcAddr));
+        if (vkCreateInstance == nullptr || vkEnumerateInstanceExtensionProperties == nullptr) {
+            fprintf(stderr, "plume: MoltenVK not linked (vkCreateInstance not found).\n");
             return;
         }
         VkResult res = VK_SUCCESS;

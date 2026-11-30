@@ -208,7 +208,10 @@ if(REXGLUE_USE_VULKAN)
     set(VMA_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
     add_subdirectory(vulkan-memory-allocator)
 
-    if(APPLE)
+    if(IOS)
+        # ios-port (2026-11-30): MoltenVK is linked statically into the app (prebuilt iPhoneOS archives, see
+        # sdk/cmake/rexglue_ios.cmake); no loader exists on iOS.
+    elseif(APPLE)
         # Build the loader and MoltenVK revisions shipped by the pinned SDK.
         # They remain runtime-loaded; no Vulkan implementation is linked into
         # rexglue itself.
@@ -302,7 +305,12 @@ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
 
 # Linux video and audio backends. Both video drivers are always built so the
 # one in use stays a runtime choice.
-if(ANDROID)
+if(IOS)
+    # ios-port: UIKit video, CoreAudio, GameController (MFi / Xbox / DualShock pads), touch for the on-screen pad.
+    set(SDL_UNIX_CONSOLE_BUILD OFF CACHE BOOL "" FORCE)
+    set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
+    set(SDL_HIDAPI ON CACHE BOOL "" FORCE)
+elseif(ANDROID)
     # Android: SDL's own activity, ANativeWindow surface and AAudio/OpenSL ES. No desktop backends.
     set(SDL_X11               OFF CACHE BOOL "" FORCE)
     set(SDL_WAYLAND           OFF CACHE BOOL "" FORCE)

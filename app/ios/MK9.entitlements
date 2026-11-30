@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The guest needs one 4.5 GB address window (4 GB virtual + 512 MB physical views). iOS gives apps a much
+	     smaller address space unless this is granted: kept by TrollStore and by signing with a paid developer
+	     account; a free Apple ID in AltStore/Sideloadly strips it. -->
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+	<!-- Lets iOS grant more RAM before jetsam (3 GB iPhone XR). Same signing caveat. -->
+	<key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+	<key>get-task-allow</key><true/>
+</dict>
+</plist>

@@ -5,7 +5,13 @@
 
 #include "renut_engine/gpu/log.h"
 
-#if defined(_WIN32)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// ios-port (2026-11-30): native_window_ios.mm implements GetNativeRenderWindow / GetRenderWindowPixelSize.
+#elif defined(_WIN32)
 #include <windows.h>
 #elif defined(__SWITCH__)
 #include <switch.h>
@@ -18,7 +24,11 @@
 
 namespace renut::gpu {
 
-#if defined(_WIN32)
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+
+// See native_window_ios.mm.
+
+#elif defined(_WIN32)
 
 namespace {
 
