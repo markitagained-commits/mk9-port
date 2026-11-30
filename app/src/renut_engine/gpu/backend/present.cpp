@@ -683,6 +683,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
 #if defined(MK9_IOS_METALFX)
   // ios-port (2026-11-30): MetalFX spatial upscaling of the frame to the size it takes on screen, then the plain
   // scan-out samples that 1:1 (metalfx_ios.mm). Falls back to the bilinear scan-out when unsupported.
+  // Build 8: render -> output resolution (MetalFX or bilinear) and supersampling down to the screen, same place.
   PresentImage upscaled;
   if (image && image->texture && image->descriptor != kInvalidDescriptor) {
     const uint32_t fw = image->source_width ? image->source_width : image->width;
@@ -690,10 +691,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     const FrameFit fit = FitFrame(out_w, out_h, fw, fh);
     const uint32_t tw = uint32_t(std::lround(fit.viewport.width / std::max(fit.visible[0], 0.01f)));
     const uint32_t th = uint32_t(std::lround(fit.viewport.height / std::max(fit.visible[1], 0.01f)));
-    if (metalfx::UpscaleForPresentLocked(s, *image, tw, th, upscaled)) {
+    if (metalfx::UpscaleForPresentLocked(s, *image, tw, th, upscaled))
       image = &upscaled;
-      cmd = s.command_list;  // the frame goes on in a new list after the split
-    }
+    cmd = s.command_list;  // the frame may go on in a new list after a split (even when it then took the plain path)
   }
 #endif
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,

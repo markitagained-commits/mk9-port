@@ -25,8 +25,8 @@
 
 REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
                       "Internal render resolution, by its height: 360p, 480p, 540p, 680p (1209x680), 720p (the "
-                      "game's own), 1080p or 1440p. Applies from the next frame.")
-    .allowed({"360p", "480p", "540p", "680p", "720p", "1080p", "1440p"});
+                      "game's own), 960p (1707x960), 1080p or 1440p. Applies from the next frame.")
+    .allowed({"360p", "480p", "540p", "680p", "720p", "960p", "1080p", "1440p"});
 // sa2-nx (2026-10-20, the user's request: MSAA for the final build, 2x): SA2 makes every render target single-sample,
 // so Renut's multisampling (N&B's targets are multisampled: banjo-nx's resolves, depth resolves and readbacks of them)
 // never ran. The game's single-sample targets get this many samples on the host, as the native renderer's sa2_msaa did;
@@ -281,6 +281,8 @@ void LatchResolutionScaleLocked() {
                     : resolution == "480p"  ? 1u
                     : resolution == "1080p" ? 2u
                     : resolution == "1440p" ? 3u
+                    // ios-port (build 8): 4/3, the code the ambient occlusion targets already use (no new shader code).
+                    : resolution == "960p"  ? 7u
                                             : 0u};
   // banjo-nx (2026-10-18): the deko3d renderer draws at the console's resolution only; its shaders are made for it
   // (tools/deko3d_glsl_opt.py, pass scale1: no per-texture scale divisor, resolution_scale 1).

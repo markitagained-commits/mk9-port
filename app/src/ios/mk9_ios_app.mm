@@ -10,11 +10,17 @@
  *   - settings: upscaler (MetalFX / bilinear; whether this device's GPU supports MetalFX is shown) and render
  *     resolution; passed to the game as command-line cvars (--ios_upscaler, --renut_resolution), which outrank
  *     mk9.toml. Stored in NSUserDefaults.
+ *   - build 8: render resolution (360p..1440p) and output resolution (Native = this phone's screen, 720p, 1080p, 1440p,
+ *     4K) chosen separately (--renut_resolution, --ios_output_resolution; with MetalFX the render is kept <= the
+ *     output), GPU memory budget (--mk9_gpu_memory_budget_mb), and device-aware first-launch defaults read from
+ *     hw.machine / physical memory (3 GB XR: 540p, 256 MB; 6 GB+ e.g. 16e: 1080p, 1024 MB; MetalFX, Native output).
  *   - build 7: movement controls (d-pad + stick / stick / d-pad -> --touch_controls_movement), the performance overlay
  *     (--mk9_perf_overlay, with --mk9_perf=1 for the per-thread and GPU times) and a one-launch audio recording for
  *     diagnostics (--audio_dump_output_s / --audio_dump_output_from_s -> Documents/audio_output.wav).
  * Logs, mk9.toml, the pipeline cache and saves live in Documents too, so they can be shared from the Files app.
  */
+#include <sys/sysctl.h>
+
 #include <algorithm>
 #include <string>
 #include <thread>
@@ -48,6 +54,35 @@ NSString *IsoInDocuments() {
   }
   return nil;
 }
+std::string HwMachine() {
+  char buf[64] = {};
+  size_t len = sizeof(buf) - 1;
+  if (sysctlbyname("hw.machine", buf, &len, nullptr, 0) != 0)
+    return "unknown";
+  return buf;
+}
+
+// Device tier from physical memory (hw.memsize, as NSProcessInfo reports it): 0 = 3 GB class (XR), 1 = 4-5 GB,
+// 2 = 6 GB and more (iPhone 16e: 8 GB).
+int DeviceTier() {
+  const double gb = double(NSProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0);
+  return gb < 3.6 ? 0 : gb < 5.5 ? 1 : 2;
+}
+NSString *DefaultRenderResolution() {
+  static NSString *const kByTier[] = {@"540p", @"720p", @"1080p"};
+  return kByTier[DeviceTier()];
+}
+int AutoBudgetMb() {
+  static const int kByTier[] = {256, 512, 1024};
+  return kByTier[DeviceTier()];
+}
+
+// The screen in pixels, landscape (nativeBounds is portrait): 1792x828 XR, 2532x1170 16e.
+CGSize NativeLandscape() {
+  const CGRect b = UIScreen.mainScreen.nativeBounds;
+  return CGSizeMake(std::max(b.size.width, b.size.height), std::min(b.size.width, b.size.height));
+}
+
 bool MetalFXSupported() {
   if (@available(iOS 16.0, *)) {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -69,12 +104,22 @@ bool MetalFXSupported() {
 @property(nonatomic, strong) UIButton *extractLocal;
 @property(nonatomic, strong) UISegmentedControl *upscaler;
 @property(nonatomic, strong) UISegmentedControl *resolution;
+@property(nonatomic, strong) UISegmentedControl *output;
+@property(nonatomic, strong) UISegmentedControl *budget;
+@property(nonatomic, strong) UILabel *pairNote;
 @property(nonatomic, strong) UISegmentedControl *movement;
 @property(nonatomic, strong) UISegmentedControl *perfOverlay;
 @property(nonatomic, strong) UISegmentedControl *recordAudio;
 @end
 
-static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"720p" ];
+// Render resolutions: the engine's render scales (render_scale.h; each is compiled into the shaders, so only these).
+static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"680p", @"720p", @"960p", @"1080p", @"1440p" ];
+static const int kResolutionHeights[] = {360, 480, 540, 680, 720, 960, 1080, 1440};
+// ios-port (build 8): ios_output_resolution values; native is this phone's screen (read at run time from the drawable).
+static NSArray<NSString *> *kOutputs = @[ @"native", @"720p", @"1080p", @"1440p", @"2160p" ];
+static const int kOutputHeights[] = {0, 720, 1080, 1440, 2160};  // 0 = native
+// GPU memory budget (mk9_gpu_memory_budget_mb); "auto" = by device (AutoBudgetMb).
+static NSArray<NSString *> *kBudgets = @[ @"auto", @"256", @"512", @"1024", @"2048" ];
 // ios-port (build 7): touch_controls_movement values, in the order of the Movement control's segments.
 static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
 
@@ -134,10 +179,45 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
              bold:NO];
 
   self.resolution = [[UISegmentedControl alloc] initWithItems:kResolutions];
-  NSString *res = [d stringForKey:@"MK9Resolution"] ?: @"540p";
+  NSString *res = [d stringForKey:@"MK9Resolution"] ?: DefaultRenderResolution();
   NSUInteger idx = [kResolutions indexOfObject:res];
-  self.resolution.selectedSegmentIndex = idx == NSNotFound ? 2 : NSInteger(idx);
-  UILabel *resNote = [self label:@"Render resolution (always 60 fps). 540p is the iPhone XR default." size:13 bold:NO];
+  if (idx == NSNotFound)
+    idx = [kResolutions indexOfObject:DefaultRenderResolution()];
+  self.resolution.selectedSegmentIndex = NSInteger(idx);
+  const CGSize native = NativeLandscape();
+  UILabel *resNote = [self
+      label:[NSString stringWithFormat:@"Render resolution: what the game draws at (always 60 fps). Default on this "
+                                       @"%s (%.0f GB): %@.",
+                                       HwMachine().c_str(),
+                                       double(NSProcessInfo.processInfo.physicalMemory) / 1073741824.0,
+                                       DefaultRenderResolution()]
+       size:13
+       bold:NO];
+  self.output = [[UISegmentedControl alloc]
+      initWithItems:@[ [NSString stringWithFormat:@"Native %.0fx%.0f", native.width, native.height], @"720p", @"1080p",
+                       @"1440p", @"4K" ]];
+  NSUInteger oi = [kOutputs indexOfObject:[d stringForKey:@"MK9Output"] ?: @"native"];
+  self.output.selectedSegmentIndex = oi == NSNotFound ? 0 : NSInteger(oi);
+  UILabel *outNote = [self label:@"Output resolution: the finished picture. Native = this screen. Above the screen = "
+                                 @"supersampling (rendered or upscaled that large, then box-filtered down: sharper, "
+                                 @"slower, more memory; 4K is heavy on 3 GB phones). MetalFX upscales render -> output; "
+                                 @"Bilinear scales it plainly."
+                            size:13
+                            bold:NO];
+  self.pairNote = [self label:@"" size:12 bold:NO];
+  self.pairNote.textColor = UIColor.lightGrayColor;
+  self.budget = [[UISegmentedControl alloc]
+      initWithItems:@[ [NSString stringWithFormat:@"Auto (%d MB)", AutoBudgetMb()], @"256 MB", @"512 MB", @"1 GB",
+                       @"2 GB" ]];
+  NSUInteger bi = [kBudgets indexOfObject:[d stringForKey:@"MK9GpuBudget"] ?: @"auto"];
+  self.budget.selectedSegmentIndex = bi == NSNotFound ? 0 : NSInteger(bi);
+  UILabel *budgetNote = [self label:@"GPU memory budget for textures: lower = less RAM, more re-uploads (hitches at "
+                                    @"stage and fighter changes)."
+                               size:13
+                               bold:NO];
+  [self.upscaler addTarget:self action:@selector(onUpscalerChanged) forControlEvents:UIControlEventValueChanged];
+  [self.resolution addTarget:self action:@selector(onRenderChanged) forControlEvents:UIControlEventValueChanged];
+  [self.output addTarget:self action:@selector(onOutputChanged) forControlEvents:UIControlEventValueChanged];
   // ios-port (build 7): movement controls, performance overlay, audio recording.
   self.movement = [[UISegmentedControl alloc] initWithItems:@[ @"D-pad + stick", @"Stick only", @"D-pad only" ]];
   NSUInteger mv = [kMovements indexOfObject:[d stringForKey:@"MK9Movement"] ?: @"both"];
@@ -165,7 +245,8 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
   help.textColor = UIColor.lightGrayColor;
 
   UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-    title, self.status, self.progress, buttons, upscalerNote, self.upscaler, resNote, self.resolution, movementNote,
+    title, self.status, self.progress, buttons, upscalerNote, self.upscaler, resNote, self.resolution, outNote,
+    self.output, self.pairNote, budgetNote, self.budget, movementNote,
     self.movement, perfNote, self.perfOverlay, recordNote, self.recordAudio, help
   ]];
   stack.axis = UILayoutConstraintAxisVertical;
@@ -188,7 +269,53 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
     [stack.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-32],
     [self.progress.widthAnchor constraintEqualToAnchor:stack.widthAnchor multiplier:0.6],
   ]];
+  [self onUpscalerChanged];
   [self refresh];
+}
+
+// The output's height on this phone: native = the screen's short side (the 16:9 frame can be at most that tall).
+- (int)outputHeight {
+  const int h = kOutputHeights[std::max<NSInteger>(0, self.output.selectedSegmentIndex)];
+  return h ? h : int(NativeLandscape().height);
+}
+- (int)renderHeight {
+  return kResolutionHeights[std::max<NSInteger>(0, self.resolution.selectedSegmentIndex)];
+}
+- (BOOL)metalfxChosen {
+  return self.upscaler.selectedSegmentIndex == 0;
+}
+// MetalFX only upscales: with it, the render is kept <= the output. Bilinear takes any pair.
+- (void)describePair {
+  const int r = [self renderHeight], o = [self outputHeight];
+  NSString *how = !self.metalfxChosen ? (r == o ? @"no scaling" : r < o ? @"bilinear upscale" : @"bilinear downscale")
+                                      : (r < o ? @"MetalFX upscale" : @"no upscale needed (render = output)");
+  const bool ss = o > int(NativeLandscape().height);
+  self.pairNote.text = [NSString stringWithFormat:@"%@ -> %dp output: %@%@", kResolutions[NSUInteger(
+                                                                                 self.resolution.selectedSegmentIndex)],
+                                                  o, how, ss ? @", then supersampled down to the screen" : @""];
+}
+- (void)onRenderChanged {
+  if (self.metalfxChosen && [self renderHeight] > [self outputHeight]) {
+    // Raise the output to the smallest that holds the render.
+    for (NSUInteger i = 1; i < kOutputs.count; ++i) {
+      if (kOutputHeights[i] >= [self renderHeight]) {
+        self.output.selectedSegmentIndex = NSInteger(i);
+        break;
+      }
+    }
+  }
+  [self describePair];
+}
+- (void)onOutputChanged {
+  if (self.metalfxChosen) {
+    // Lower the render to the largest that fits the output.
+    while (self.resolution.selectedSegmentIndex > 0 && [self renderHeight] > [self outputHeight])
+      self.resolution.selectedSegmentIndex -= 1;
+  }
+  [self describePair];
+}
+- (void)onUpscalerChanged {
+  [self onRenderChanged];
 }
 
 - (BOOL)prefersStatusBarHidden {
@@ -215,6 +342,8 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
   NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
   [d setObject:self.upscaler.selectedSegmentIndex == 1 ? @"bilinear" : @"metalfx" forKey:@"MK9Upscaler"];
   [d setObject:kResolutions[NSUInteger(self.resolution.selectedSegmentIndex)] forKey:@"MK9Resolution"];
+  [d setObject:kOutputs[NSUInteger(std::max<NSInteger>(0, self.output.selectedSegmentIndex))] forKey:@"MK9Output"];
+  [d setObject:kBudgets[NSUInteger(std::max<NSInteger>(0, self.budget.selectedSegmentIndex))] forKey:@"MK9GpuBudget"];
   [d setObject:kMovements[NSUInteger(std::max<NSInteger>(0, self.movement.selectedSegmentIndex))] forKey:@"MK9Movement"];
   [d setBool:self.perfOverlay.selectedSegmentIndex == 1 forKey:@"MK9PerfOverlay"];
   self.recordAudioThisLaunch = self.recordAudio.selectedSegmentIndex == 1;  // one launch only, never stored
@@ -363,9 +492,20 @@ extern "C" void rex_ios_prelaunch(std::vector<std::string> *extra_args) {
     window.rootViewController = nil;
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSString *upscaler = [d stringForKey:@"MK9Upscaler"] ?: @"metalfx";
-    NSString *res = [d stringForKey:@"MK9Resolution"] ?: @"540p";
+    NSString *res = [d stringForKey:@"MK9Resolution"] ?: DefaultRenderResolution();
     extra_args->push_back(std::string("--ios_upscaler=") + upscaler.UTF8String);
     extra_args->push_back(std::string("--renut_resolution=") + res.UTF8String);
+    // ios-port (build 8): output resolution and the GPU memory budget (auto = by device).
+    NSString *output = [d stringForKey:@"MK9Output"] ?: @"native";
+    extra_args->push_back(std::string("--ios_output_resolution=") + output.UTF8String);
+    NSString *budget = [d stringForKey:@"MK9GpuBudget"] ?: @"auto";
+    const int budget_mb = [budget isEqualToString:@"auto"] ? AutoBudgetMb() : std::max(64, budget.intValue);
+    extra_args->push_back("--mk9_gpu_memory_budget_mb=" + std::to_string(budget_mb));
+    // Release cold textures with this much of the budget left (96 MB was the 3 GB tuning of 256 MB).
+    extra_args->push_back("--banjo_renut_textures_reserve_mb=" + std::to_string(budget_mb <= 256 ? 96 : budget_mb <= 512 ? 160 : 256));
+    NSLog(@"MK9 launcher: %s, %.1f GB, tier %d: render %@, output %@, upscaler %@, budget %d MB", HwMachine().c_str(),
+          double(NSProcessInfo.processInfo.physicalMemory) / 1073741824.0, DeviceTier(), res, output, upscaler,
+          budget_mb);
     // ios-port (build 7)
     NSString *movement = [d stringForKey:@"MK9Movement"] ?: @"both";
     extra_args->push_back(std::string("--touch_controls_movement=") + movement.UTF8String);

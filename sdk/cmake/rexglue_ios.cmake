@@ -59,6 +59,8 @@ function(rexglue_ios_configure_target target_name)
         "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion" "-framework CoreHaptics"
         "-framework CoreFoundation" "-framework CoreVideo" "-framework Security"
         "-framework UniformTypeIdentifiers"
+        # build 8: MPSImageBilinearScale for the output-resolution / supersampling passes (metalfx_ios.mm).
+        "-framework MetalPerformanceShaders"
         # MetalFX exists from iOS 16; weak so the app still starts on iOS 15 (the scaler is then never created).
         "-weak_framework MetalFX")
 

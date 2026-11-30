@@ -29,7 +29,9 @@ banjo_renut_pipeline_cache = true
 touch_controls = "auto"
 banjo_deko3d_alpha_spec = true
 
-# 3 GB RAM (iOS kills an app at roughly 1.8-2 GB on the XR): the Android "low720" tier's numbers.
+# 3 GB RAM (iOS kills an app at roughly 1.8-2 GB on the XR): the Android "low720" tier's numbers. Build 8: the
+# launcher passes device-aware values on the command line (which outrank these): render resolution, output resolution
+# and mk9_gpu_memory_budget_mb by physical memory (XR 540p / 256 MB; 6 GB+ such as the iPhone 16e 1080p / 1024 MB).
 renut_resolution = "540p"
 mk9_fps_cap = 60
 mk9_gpu_memory_budget_mb = 256
@@ -43,3 +45,6 @@ audio_sdl_pump_queue = 6
 
 # ios-port (build 7): on-screen d-pad AND floating stick at the same time (launcher "Movement" can change it).
 touch_controls_movement = "both"
+
+# ios-port (build 8): output resolution (native = this phone's screen; 720p..2160p, above the screen = supersampling).
+ios_output_resolution = "native"
