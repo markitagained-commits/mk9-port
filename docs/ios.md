@@ -41,6 +41,26 @@ perceptual colour processing). The frame's `MTLTexture` and MoltenVK's `MTLComma
 run-time `[MTLFXSpatialScalerDescriptor supportsDevice:]`; if it says NO (or iOS is older than 16, or the scaler fails),
 the game uses the bilinear scan-out. The launcher shows which case applies on the device.
 
+## Launcher settings (build 8)
+
+- **Movement**: "D-pad + stick" (default) shows the 8-way d-pad in the bottom-left corner and the floating stick at
+  the same time (a thumb on the d-pad presses the pad's d-pad buttons; a thumb anywhere else on the left 45 % is the
+  stick, which sends the left stick and the d-pad direction); "Stick only" and "D-pad only" show one of them.
+  Buttons follow MK9's Xbox 360 defaults: RB Throw, LB Tag, LT Flip Stance, RT Block, LT+RT X-Ray.
+- **Performance overlay**: FPS, frame time, 1 % low, game / render / GPU ms a frame and which one limits, render
+  resolution, memory footprint, thermal state and audio underruns at the top of the screen. Turning it on also starts
+  the built-in profiler (logs/perf.txt every 5 s; the per-thread CPU sampler stays off on iOS).
+- **Audio diagnostics**: "Record on this launch" saves 30 s of exactly what the game sends to the speaker (starting
+  20 s after Play) as audio_output.wav in Files > On My iPhone > MK9. Not kept for the next launch.
+
+## Audio (build 8)
+
+CoreAudio consumes 1024-sample buffers, so the SDL driver asked the game for 4 audio frames (256 samples each) in a
+row every 21 ms. The Switch port found that this pattern starves MK9's audio server voice ("robotic" in-game audio)
+and fixed it with a pump; the iOS build now uses the same pump (audio_sdl_pump = true: one frame every 5.333 ms,
+6 frames queued, oldest dropped if the device stops consuming). The game's audio thread and the pump run at
+user-interactive QoS. perf.txt has an "audio" line (frames, underruns, frames per device callback, device buffer).
+
 ## Install (unsigned IPA)
 
 - **TrollStore** (iOS 15.0-16.6.1 / 17.0 on supported devices): open the IPA in TrollStore. Keeps the ad-hoc

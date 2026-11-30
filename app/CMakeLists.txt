@@ -114,6 +114,8 @@ endif()
 if(IOS)
     # ios-port (2026-11-30): game-file import from the Files app, Documents data folder, launch screen hooks.
     list(APPEND MK9_SOURCES src/ios/mk9_ios_app.mm)
+    # ios-port (build 7): the on-screen performance overlay (mk9_perf_overlay, the launcher's switch).
+    list(APPEND MK9_SOURCES src/ios/mk9_perf_overlay.mm)
 endif()
 
 # Diagnostic builds only (temporary hooks generated under out/diag): extra sources, empty by default.

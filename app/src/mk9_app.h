@@ -38,6 +38,10 @@
 #include "mk9_builtin_config.h"  // generated from app/mk9_switch_defaults.toml or mk9_android_defaults.toml (CMake)
 #endif
 
+#if REX_PLATFORM_IOS
+#include "ios/mk9_perf_overlay.h"  // ios-port (build 7)
+#endif
+
 #if REX_PLATFORM_ANDROID
 namespace mk9::android {
 void ApplyQualityPreset();  // src/mk9_android_presets.cpp
@@ -162,6 +166,11 @@ class Mk9App : public rex::ReXApp {
   }
 #endif
 
+#if REX_PLATFORM_IOS
+  // ios-port (build 7): the performance overlay (the launcher's switch; mk9_perf_overlay), next to the touch pad's.
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override { perf_overlay_ = mk9::ios::CreatePerfOverlay(drawer); }
+#endif
+
   // Test snapshots of the game image (mk9_snapshot_s), read from the presenter's guest output.
   void OnPostSetup() override {
     mk9::hang_watch::Start();  // Switch: thread stacks in logs/rex/rex_crash.log when no frame comes (mk9_hang_dump_s)
@@ -190,6 +199,9 @@ class Mk9App : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+#if REX_PLATFORM_IOS
+    perf_overlay_.reset();  // before the SDK destroys the ImGui drawer (ReXApp::OnDestroy calls this first)
+#endif
 #if SA2_RENUT_RENDERER
     if (banjo::renut_gpu::Active()) renut::gpu::ShutdownRenderer();
 #endif
@@ -215,4 +227,8 @@ class Mk9App : public rex::ReXApp {
       REXLOG_INFO("guest image written to {}", path);
     }
   }
+#if REX_PLATFORM_IOS
+ private:
+  std::unique_ptr<rex::ui::ImGuiDialog> perf_overlay_;
+#endif
 };

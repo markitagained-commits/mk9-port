@@ -27,7 +27,11 @@
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
+#include <rex/platform.h>
 #include <SDL3/SDL.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 REXCVAR_DEFINE_INT32(audio_sdl_burst_frames, 0, "Audio",
@@ -35,8 +39,14 @@ REXCVAR_DEFINE_INT32(audio_sdl_burst_frames, 0, "Audio",
                      "releases in a row, like the Switch driver with 4-frame buffers; "
                      "0 or 1 = one by one, as usual");
 REXCVAR_DEFINE_BOOL(audio_sdl_pump, false, "Audio",
-                    "Diagnostic: a thread requests a game frame every 5.333 ms (like the pump of the "
-                    "Switch driver) and SDL stops releasing the semaphore on consumption");
+                    "A thread requests a game frame every 5.333 ms (like the pump of the Switch driver) and SDL "
+                    "stops releasing the semaphore on consumption. Without it, a device that consumes 1024-sample "
+                    "buffers (iOS CoreAudio) asks the game for 4 frames in a row, which leaves MK9's audio server "
+                    "voice without a packet (robotic in-game audio, found on the Switch); on in the iOS build");
+REXCVAR_DEFINE_INT32(audio_sdl_pump_queue, 6, "Audio",
+                     "With audio_sdl_pump: game frames kept queued for the device (6 = 32 ms); the device takes up "
+                     "to 4 at once on iOS")
+    .range(4, 16);
 REXCVAR_DEFINE_INT32(audio_dump_output_s, 0, "Audio",
                      "Diagnostic: seconds of what the SDL driver delivers to the device (including the "
                      "silences from missing frames) that are saved to audio_output.wav; 0 = none");
@@ -56,6 +66,14 @@ struct DumpOutput {
 DumpOutput dump_output;
 uint64_t frames_with_data = 0;
 uint64_t frames_of_silence = 0;
+// ios-port (build 7): run totals for the profiler / overlay (GetOutputStats), any thread may read them.
+std::atomic<uint64_t> total_frames_data{0};
+std::atomic<uint64_t> total_frames_silence{0};
+std::atomic<uint64_t> total_callbacks{0};
+std::atomic<uint32_t> max_frames_per_callback{0};
+std::atomic<uint64_t> total_pump_drops{0};
+std::atomic<uint32_t> device_sample_frames{0};
+std::atomic<uint32_t> device_freq{0};
 std::chrono::steady_clock::time_point last_report_output{};
 
 void RecordOutput(const float* data, int bytes, uint32_t channels) {
@@ -68,6 +86,10 @@ void RecordOutput(const float* data, int bytes, uint32_t channels) {
   if (dump_output.skipped < skip) {
     dump_output.skipped += samples / channels;
     return;
+  }
+  if (dump_output.samples.empty()) {
+    // ios-port (build 7): one allocation up front, not repeated growth on the audio thread while recording.
+    dump_output.samples.reserve(size_t(seconds) * 48000 * channels + samples);
   }
   dump_output.samples.insert(dump_output.samples.end(), data, data + samples);
   if (dump_output.samples.size() < size_t(seconds) * 48000 * channels) {
@@ -101,13 +123,20 @@ void RecordOutput(const float* data, int bytes, uint32_t channels) {
 
 void CountFrame(bool silence) {
   ++(silence ? frames_of_silence : frames_with_data);
+  (silence ? total_frames_silence : total_frames_data).fetch_add(1, std::memory_order_relaxed);
   const auto now = std::chrono::steady_clock::now();
   if (now - last_report_output < std::chrono::seconds(10)) {
     return;
   }
   if (last_report_output.time_since_epoch().count() != 0) {
-    REXAPU_INFO("[audio] SDL in 10 s: {} frames with data and {} of silence from missing frames",
-                frames_with_data, frames_of_silence);
+    // ios-port (build 7): at warn level when the device got silence (an underrun), so release logs (warn) show it.
+    if (frames_of_silence) {
+      REXAPU_WARN("[audio] SDL in 10 s: {} frames with data and {} of silence from missing frames (underrun)",
+                  frames_with_data, frames_of_silence);
+    } else {
+      REXAPU_INFO("[audio] SDL in 10 s: {} frames with data and {} of silence from missing frames",
+                  frames_with_data, frames_of_silence);
+    }
   }
   frames_with_data = 0;
   frames_of_silence = 0;
@@ -115,6 +144,18 @@ void CountFrame(bool silence) {
 }
 
 }  // namespace
+
+OutputStats GetOutputStats() {
+  OutputStats o;
+  o.frames_data = total_frames_data.load(std::memory_order_relaxed);
+  o.frames_silence = total_frames_silence.load(std::memory_order_relaxed);
+  o.callbacks = total_callbacks.load(std::memory_order_relaxed);
+  o.max_frames_per_callback = max_frames_per_callback.load(std::memory_order_relaxed);
+  o.pump_drops = total_pump_drops.load(std::memory_order_relaxed);
+  o.device_sample_frames = device_sample_frames.load(std::memory_order_relaxed);
+  o.device_freq = device_freq.load(std::memory_order_relaxed);
+  return o;
+}
 
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
@@ -160,7 +201,8 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
 
-  if (!SDL_GetAudioDeviceFormat(sdl_device, &obtained_spec, NULL)) {
+  int obtained_frames = 0;
+  if (!SDL_GetAudioDeviceFormat(sdl_device, &obtained_spec, &obtained_frames)) {
     REXAPU_WARN("SDL_GetAudioDeviceFormat() failed: {}", SDL_GetError());
     obtained_spec = desired_spec;
   }
@@ -189,9 +231,15 @@ bool SDLAudioDriver::Initialize() {
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
+  // ios-port (build 7): at warn level (the release log level) with the device's buffer size, which decides how many
+  // game frames each device callback takes at once.
+  REXAPU_WARN("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}, {} sample frames per device buffer; "
+              "submitting {} ch; pump {}",
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
+              static_cast<uint32_t>(obtained_spec.format), obtained_frames, static_cast<int>(sdl_device_channels_),
+              REXCVAR_GET(audio_sdl_pump) ? "on" : "off");
+  device_sample_frames.store(uint32_t(std::max(obtained_frames, 0)), std::memory_order_relaxed);
+  device_freq.store(uint32_t(std::max(obtained_spec.freq, 0)), std::memory_order_relaxed);
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
@@ -201,37 +249,65 @@ bool SDLAudioDriver::Initialize() {
   if (REXCVAR_GET(audio_sdl_pump)) {
     active_pump_ = true;
     pump_ = std::thread([this]() { Pump(); });
-    REXAPU_INFO("audio: diagnostic pump at 187.5 Hz active");
+    REXAPU_INFO("audio: pump at 187.5 Hz active, {} frames queued", REXCVAR_GET(audio_sdl_pump_queue));
   }
 
   return true;
 }
 
 void SDLAudioDriver::Pump() {
+#if defined(__APPLE__)
+  // ios-port (build 7): the pump paces the game's audio; keep it on a performance core ahead of the game threads.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   using Clock = std::chrono::steady_clock;
   const auto interval =
       std::chrono::nanoseconds(1'000'000'000ll * channel_samples_ / frame_frequency_);
+  const size_t target = size_t(std::clamp(REXCVAR_GET(audio_sdl_pump_queue), 4, 16));
+  // As the Switch pump (mk9-nx 2026-10-21): with the queue above target for this many ticks (~0.34 s: the device is
+  // not consuming, e.g. a route change or an interruption), the oldest frame is dropped and one more requested, so
+  // the game's audio clock keeps running (MK9 waits for a movie's voice to drain: a frozen menu otherwise).
+  constexpr uint32_t kStalledTicksBeforeDrop = 64;
+  uint32_t stalled_ticks = 0;
   auto deadline = Clock::now() + interval;
   while (active_pump_.load(std::memory_order_relaxed)) {
-    const auto now = Clock::now();
-    if (now < deadline) {
+#if REX_PLATFORM_WIN32
+    if (Clock::now() < deadline) {
       std::this_thread::yield();  // no sleep: on Windows it can overshoot by several ms
       continue;
     }
+#else
+    // ios-port (build 7): an absolute-deadline sleep instead of spinning a core at 187.5 Hz (battery, heat).
+    std::this_thread::sleep_until(deadline);
+#endif
+    const auto now = Clock::now();
     size_t in_queue;
     {
       std::unique_lock<std::mutex> guard(frames_mutex_);
       in_queue = frames_queued_.size();
     }
-    if (in_queue <= 6) {
+    if (in_queue <= target) {
+      semaphore_->Release(1, nullptr);
+      stalled_ticks = 0;
+    } else if (++stalled_ticks >= kStalledTicksBeforeDrop) {
+      std::unique_lock<std::mutex> guard(frames_mutex_);
+      if (!frames_queued_.empty()) {
+        frames_unused_.push(frames_queued_.front());
+        frames_queued_.pop();
+        if (total_pump_drops.fetch_add(1, std::memory_order_relaxed) == 0) {
+          REXAPU_WARN("[audio] the device stopped consuming frames; dropping the oldest to keep the game's audio "
+                      "running");
+        }
+      }
+      guard.unlock();
       semaphore_->Release(1, nullptr);
     }
     if (in_queue < 2) {
-      semaphore_->Release(1, nullptr);
+      semaphore_->Release(1, nullptr);  // the queue has emptied: one more to catch up
     }
     deadline += interval;
     if (now >= deadline) {
-      deadline = now + interval;
+      deadline = now + interval;  // more than one tick late: no catch-up burst
     }
   }
 }
@@ -297,6 +373,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     return;
   }
   const auto driver = static_cast<SDLAudioDriver*>(userdata);
+  // ios-port (build 7): how many game frames one device callback asks for (4 on a 1024-sample device).
+  total_callbacks.fetch_add(1, std::memory_order_relaxed);
+  {
+    const int frame_bytes = int(sizeof(float) * channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
+    const uint32_t frames = uint32_t((std::max(additional_amount, 0) + frame_bytes - 1) / frame_bytes);
+    uint32_t prev = max_frames_per_callback.load(std::memory_order_relaxed);
+    while (frames > prev && !max_frames_per_callback.compare_exchange_weak(prev, frames, std::memory_order_relaxed)) {
+    }
+  }
   const int sample_count =
       static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
   const int len = static_cast<int>(sizeof(float) * sample_count);

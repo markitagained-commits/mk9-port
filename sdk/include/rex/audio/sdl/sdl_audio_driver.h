@@ -25,6 +25,18 @@
 
 namespace rex::audio::sdl {
 
+/// ios-port (build 7): run totals of the SDL output, for the profiler (perf.txt) and the performance overlay.
+struct OutputStats {
+  uint64_t frames_data = 0;     ///< game frames (256 samples) handed to the device
+  uint64_t frames_silence = 0;  ///< frames of silence the device got because no game frame was queued (underruns)
+  uint64_t callbacks = 0;       ///< device callbacks
+  uint32_t max_frames_per_callback = 0;  ///< most game frames one callback asked for
+  uint64_t pump_drops = 0;      ///< audio_sdl_pump: frames dropped while the device was not consuming
+  uint32_t device_sample_frames = 0;  ///< the device's buffer size in sample frames (0: unknown)
+  uint32_t device_freq = 0;
+};
+OutputStats GetOutputStats();
+
 class SDLAudioDriver : public AudioDriver {
  public:
   SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);

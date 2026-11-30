@@ -30,3 +30,19 @@ touch_controls_scale = 100
 # Stick dead zone (percent of its radius) and the extra width of the diagonals (degrees) for down-forward/back.
 touch_controls_stick_deadzone = 15
 touch_controls_diagonal_bias = 6
+# Movement controls: both = d-pad (bottom-left corner) and the floating stick at the same time, joystick = stick only,
+# dpad = d-pad only. The launcher's "Movement" choice is passed on the command line and wins over this line.
+# touch_controls_movement = "both"
+# Buttons (MK9's Xbox 360 defaults): X FP, Y BP, A FK, B BK, RT Block, RB Throw, LB Tag, LT Flip Stance, LT+RT X-Ray.
+# touch_map_throw = "RB"
+# touch_map_tag = "LB"
+# touch_map_flip = "LT"
+
+# Performance overlay (FPS, frame time, game/render/GPU ms, memory, heat, audio underruns): the launcher's
+# "Performance overlay" switch; it also turns on the profiler (mk9_perf = 1, logs/perf.txt every 5 s).
+# mk9_perf_overlay = false
+
+# Audio diagnostics: seconds of what the game sends to the speaker saved as Documents/audio_output.wav, starting
+# audio_dump_output_from_s seconds after launch (the launcher's "Record audio" switch sets both).
+# audio_dump_output_s = 0
+# audio_dump_output_from_s = 0

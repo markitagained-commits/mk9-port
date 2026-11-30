@@ -34,3 +34,12 @@ renut_resolution = "540p"
 mk9_fps_cap = 60
 mk9_gpu_memory_budget_mb = 256
 banjo_renut_textures_reserve_mb = 96
+
+# ios-port (build 7): CoreAudio consumes 1024-sample buffers, so without a pump the game was asked for 4 audio frames
+# in a row every 21 ms, which starves MK9's audio server voice (the Switch's "robotic audio"). The pump asks for one
+# frame every 5.333 ms, as the console does.
+audio_sdl_pump = true
+audio_sdl_pump_queue = 6
+
+# ios-port (build 7): on-screen d-pad AND floating stick at the same time (launcher "Movement" can change it).
+touch_controls_movement = "both"

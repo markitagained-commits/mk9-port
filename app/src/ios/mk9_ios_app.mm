@@ -10,8 +10,12 @@
  *   - settings: upscaler (MetalFX / bilinear; whether this device's GPU supports MetalFX is shown) and render
  *     resolution; passed to the game as command-line cvars (--ios_upscaler, --renut_resolution), which outrank
  *     mk9.toml. Stored in NSUserDefaults.
+ *   - build 7: movement controls (d-pad + stick / stick / d-pad -> --touch_controls_movement), the performance overlay
+ *     (--mk9_perf_overlay, with --mk9_perf=1 for the per-thread and GPU times) and a one-launch audio recording for
+ *     diagnostics (--audio_dump_output_s / --audio_dump_output_from_s -> Documents/audio_output.wav).
  * Logs, mk9.toml, the pipeline cache and saves live in Documents too, so they can be shared from the Files app.
  */
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,15 +62,21 @@ bool MetalFXSupported() {
 @property(nonatomic) BOOL done;
 @property(nonatomic) BOOL busy;
 @property(nonatomic) BOOL pickingFolder;
+@property(nonatomic) BOOL recordAudioThisLaunch;
 @property(nonatomic, strong) UILabel *status;
 @property(nonatomic, strong) UIProgressView *progress;
 @property(nonatomic, strong) UIButton *play;
 @property(nonatomic, strong) UIButton *extractLocal;
 @property(nonatomic, strong) UISegmentedControl *upscaler;
 @property(nonatomic, strong) UISegmentedControl *resolution;
+@property(nonatomic, strong) UISegmentedControl *movement;
+@property(nonatomic, strong) UISegmentedControl *perfOverlay;
+@property(nonatomic, strong) UISegmentedControl *recordAudio;
 @end
 
 static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"720p" ];
+// ios-port (build 7): touch_controls_movement values, in the order of the Movement control's segments.
+static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
 
 @implementation MK9Launcher
 
@@ -128,6 +138,26 @@ static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"720p"
   NSUInteger idx = [kResolutions indexOfObject:res];
   self.resolution.selectedSegmentIndex = idx == NSNotFound ? 2 : NSInteger(idx);
   UILabel *resNote = [self label:@"Render resolution (always 60 fps). 540p is the iPhone XR default." size:13 bold:NO];
+  // ios-port (build 7): movement controls, performance overlay, audio recording.
+  self.movement = [[UISegmentedControl alloc] initWithItems:@[ @"D-pad + stick", @"Stick only", @"D-pad only" ]];
+  NSUInteger mv = [kMovements indexOfObject:[d stringForKey:@"MK9Movement"] ?: @"both"];
+  self.movement.selectedSegmentIndex = mv == NSNotFound ? 0 : NSInteger(mv);
+  UILabel *movementNote = [self label:@"On-screen movement: d-pad (bottom-left corner) and the floating stick together, "
+                                      @"or just one of them."
+                                 size:13
+                                 bold:NO];
+  self.perfOverlay = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"On" ]];
+  self.perfOverlay.selectedSegmentIndex = [d boolForKey:@"MK9PerfOverlay"] ? 1 : 0;
+  UILabel *perfNote = [self label:@"Performance overlay: FPS, frame times, game / render / GPU ms, memory, heat and "
+                                  @"audio underruns at the top of the screen (also writes logs/perf.txt)."
+                             size:13
+                             bold:NO];
+  self.recordAudio = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"Record on this launch" ]];
+  self.recordAudio.selectedSegmentIndex = 0;
+  UILabel *recordNote = [self label:@"Audio diagnostics: saves 30 s of exactly what the game sends to the speaker, "
+                                    @"starting 20 s after Play, as audio_output.wav in Files › On My iPhone › MK9."
+                               size:13
+                               bold:NO];
   UILabel *help = [self label:@"Your own Xbox 360 disc only. You can also copy an ISO or the extracted game_root "
                               @"folder into Files › On My iPhone › MK9. Logs are in the logs folder there."
                          size:12
@@ -135,7 +165,8 @@ static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"720p"
   help.textColor = UIColor.lightGrayColor;
 
   UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-    title, self.status, self.progress, buttons, upscalerNote, self.upscaler, resNote, self.resolution, help
+    title, self.status, self.progress, buttons, upscalerNote, self.upscaler, resNote, self.resolution, movementNote,
+    self.movement, perfNote, self.perfOverlay, recordNote, self.recordAudio, help
   ]];
   stack.axis = UILayoutConstraintAxisVertical;
   stack.alignment = UIStackViewAlignmentCenter;
@@ -184,6 +215,9 @@ static NSArray<NSString *> *kResolutions = @[ @"360p", @"480p", @"540p", @"720p"
   NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
   [d setObject:self.upscaler.selectedSegmentIndex == 1 ? @"bilinear" : @"metalfx" forKey:@"MK9Upscaler"];
   [d setObject:kResolutions[NSUInteger(self.resolution.selectedSegmentIndex)] forKey:@"MK9Resolution"];
+  [d setObject:kMovements[NSUInteger(std::max<NSInteger>(0, self.movement.selectedSegmentIndex))] forKey:@"MK9Movement"];
+  [d setBool:self.perfOverlay.selectedSegmentIndex == 1 forKey:@"MK9PerfOverlay"];
+  self.recordAudioThisLaunch = self.recordAudio.selectedSegmentIndex == 1;  // one launch only, never stored
   self.done = YES;
 }
 
@@ -332,5 +366,18 @@ extern "C" void rex_ios_prelaunch(std::vector<std::string> *extra_args) {
     NSString *res = [d stringForKey:@"MK9Resolution"] ?: @"540p";
     extra_args->push_back(std::string("--ios_upscaler=") + upscaler.UTF8String);
     extra_args->push_back(std::string("--renut_resolution=") + res.UTF8String);
+    // ios-port (build 7)
+    NSString *movement = [d stringForKey:@"MK9Movement"] ?: @"both";
+    extra_args->push_back(std::string("--touch_controls_movement=") + movement.UTF8String);
+    if ([d boolForKey:@"MK9PerfOverlay"]) {
+      extra_args->push_back("--mk9_perf_overlay=true");
+      extra_args->push_back("--mk9_perf=1");
+    } else {
+      extra_args->push_back("--mk9_perf_overlay=false");
+    }
+    if (launcher.recordAudioThisLaunch) {
+      extra_args->push_back("--audio_dump_output_s=30");
+      extra_args->push_back("--audio_dump_output_from_s=20");
+    }
   }
 }

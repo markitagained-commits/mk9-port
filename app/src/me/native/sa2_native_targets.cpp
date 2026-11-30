@@ -2595,7 +2595,7 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
         if (ms > 30.0) {
           uint64_t end = 0;
 #if defined(__aarch64__)
-          #if defined(__ANDROID__)
+          #if defined(__ANDROID__) || defined(__APPLE__)
     asm volatile("mrs %0, cntvct_el0" : "=r"(end));  // Android traps CNTPCT_EL0 at EL0 (SIGILL on Exynos); CNTVCT is allowed
 #else
     asm volatile("mrs %0, cntpct_el0" : "=r"(end));

@@ -24,6 +24,9 @@
 #include <rex/system/thread_state.h>
 #include <rex/thread.h>
 #include <rex/cvar.h>
+#if REX_PLATFORM_IOS
+#include <pthread/qos.h>
+#endif
 
 REXCVAR_DEFINE_INT32(
     audio_maxqframes, 8, "Audio",
@@ -114,6 +117,11 @@ X_STATUS AudioSystem::Setup(system::KernelState* kernel_state) {
 }
 
 void AudioSystem::WorkerThreadMain() {
+#if REX_PLATFORM_IOS
+  // ios-port (build 7): this thread runs the game's audio callback (its mixer and the XMA kicks it decodes on this
+  // thread); user-interactive QoS keeps it on a performance core when the game threads load the CPU.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   // Initialize driver and ringbuffer.
   Initialize();
 

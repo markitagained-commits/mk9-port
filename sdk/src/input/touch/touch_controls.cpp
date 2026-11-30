@@ -203,15 +203,25 @@ std::vector<TouchControls::Control> TouchControls::DefaultLayout() {
   stick.nr = 140 * k;  // base radius: full deflection 140 px from where the thumb landed
   stick.zone = 0.45f;  // any finger landing on the left 45 % of the screen (not on a button) is the stick
   constexpr HAnchor R = HAnchor::kRight, C = HAnchor::kCenter;
+  // ios-port (build 7): touch_controls_movement = "both" shows the d-pad AND the stick at the same time, so they
+  // must not sit on top of each other: the d-pad goes into the bottom-left corner (a little smaller) and the stick's
+  // resting place moves to its right. The stick still floats (a thumb landing anywhere on the left 45 % that is not
+  // on the d-pad is the stick).
+  const bool both = REXCVAR_GET(touch_controls_movement) == "both";
+  if (both) {
+    stick.nx = 640 * k;
+    stick.ny = 330 * k;
+    stick.nr = 130 * k;
+  }
   // android-port (vc10): the fixed 8-way d-pad (touch_controls_movement = dpad / both): big, bottom left, a finger on it
   // keeps it while sliding between directions (no lift between down and down-forward).
   Control dpad;
   dpad.kind = ControlKind::kDpad;
   dpad.side = HAnchor::kLeft;
   dpad.bottom = true;
-  dpad.nx = 270 * k;
-  dpad.ny = 270 * k;
-  dpad.nr = 175 * k;
+  dpad.nx = (both ? 235 : 270) * k;
+  dpad.ny = (both ? 235 : 270) * k;
+  dpad.nr = (both ? 155 : 175) * k;
   dpad.label = "D-pad";
   // A fighting button: its role (the MK9 action, drawn small) and the Xbox input its touch_map_* cvar names (drawn
   // big). A value that does not parse keeps MK9's default.
@@ -328,7 +338,11 @@ int TouchControls::ButtonAt(float x, float y) const {
     if (c.kind == ControlKind::kFloatStick || c.r <= 0 || !MovementShows(c.kind)) continue;
     const float dx = x - c.x, dy = y - c.y;
     const float d = std::sqrt(dx * dx + dy * dy) / c.r;
-    const float reach = (c.kind == ControlKind::kStick || c.kind == ControlKind::kDpad) ? 1.6f : 1.2f;
+    // ios-port (build 7): with the stick shown too ("both"), the d-pad's catch area is smaller (1.3 radii) so the
+    // stick keeps the space right of and above it.
+    const float reach = c.kind == ControlKind::kDpad
+                            ? (REXCVAR_GET(touch_controls_movement) == "both" ? 1.3f : 1.6f)
+                            : c.kind == ControlKind::kStick ? 1.6f : 1.2f;
     if (d <= reach && (best < 0 || d < best_d)) {
       best = int(i);
       best_d = d;

@@ -79,7 +79,7 @@ void Report() {
   if (dt > 30000) {
 #if defined(__aarch64__)
     uint64_t end = 0;
-    #if defined(__ANDROID__)
+    #if defined(__ANDROID__) || defined(__APPLE__)  // ios-port (build 7): CNTVCT on Apple too (mach_absolute_time's)
     asm volatile("mrs %0, cntvct_el0" : "=r"(end));  // Android traps CNTPCT_EL0 at EL0 (SIGILL on Exynos); CNTVCT is allowed
 #else
     asm volatile("mrs %0, cntpct_el0" : "=r"(end));

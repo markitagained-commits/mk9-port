@@ -27,6 +27,12 @@
 #include <fcntl.h>
 #include <signal.h>
 #if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if !defined(__SWITCH__)
+#include <rex/audio/sdl/sdl_audio_driver.h>
+#endif
+#if defined(__APPLE__)
 // ios-port: Darwin has no ELF program headers (link.h), no SYS_gettid and no POSIX per-thread CPU-time timers
 // (timer_create): the sampler is off there and libmain.so's range/BuildId stay empty; the 5 s blocks still run.
 #include <pthread.h>
@@ -346,6 +352,13 @@ std::string ReadSmall(const char *path) {
 }
 
 int64_t RssKb() {
+#if defined(__APPLE__)
+  // ios-port (build 7): no /proc on iOS. phys_footprint is the number jetsam kills the app on (~1.8-2 GB on the XR).
+  task_vm_info_data_t info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return -1;
+  return int64_t(info.phys_footprint / 1024);
+#endif
   const std::string statm = ReadSmall("/proc/self/statm");
   long size = 0, resident = 0;
   if (std::sscanf(statm.c_str(), "%ld %ld", &size, &resident) != 2) return -1;
@@ -563,6 +576,21 @@ void WriteWindow(double seconds) {
            buf_b / 1048576.0, (long long)pp::g_gauges[pp::kGpuBuffers].load(), img_b / 1048576.0,
            (long long)pp::g_gauges[pp::kGpuImages].load());
   o += TopPixelShaders(rf);  // android-port (vc10)
+#if !defined(__SWITCH__)
+  {
+    // ios-port (build 7): the SDL audio output in this window: frames played, underruns (silence the device got
+    // because the game had no frame queued), the most frames one device callback asked for, pump drops.
+    static rex::audio::sdl::OutputStats prev{};
+    const rex::audio::sdl::OutputStats a = rex::audio::sdl::GetOutputStats();
+    o += Fmt("  audio        : %llu frames played, %llu underrun frames (silence), %llu device callbacks, at most %u "
+             "frames a callback (run), device buffer %u frames at %u Hz, pump drops %llu\n",
+             (unsigned long long)(a.frames_data - prev.frames_data),
+             (unsigned long long)(a.frames_silence - prev.frames_silence),
+             (unsigned long long)(a.callbacks - prev.callbacks), a.max_frames_per_callback, a.device_sample_frames,
+             a.device_freq, (unsigned long long)(a.pump_drops - prev.pump_drops));
+    prev = a;
+  }
+#endif
   o += "  cpu          : " + CpuLine() + "\n";
   {
     std::lock_guard lock(s.write_mutex);
