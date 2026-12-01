@@ -43,6 +43,8 @@
 
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/perf/mk9_hitch.h"  // build 9: scaler set-up / failure lines in perf.txt
+#include "renut_engine/perf/mk9_perf.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -109,6 +111,9 @@ void SetStatus(State &g, const std::string &line) {
     g.status = line;
     std::snprintf(g_status_line, sizeof(g_status_line), "%s", line.c_str());
     REXLOG_WARN("[ios] {}", g.status);
+    // build 9: every change of the scaler's state in perf.txt too (a line per change, not per frame).
+    mk9::perf::Event("output scaler: %s", g.status.c_str());
+    mk9::hitch::Line(("[scaler] " + g.status).c_str());
   }
 }
 
@@ -137,32 +142,75 @@ void FreeTarget(VkTarget &t) {
   t = VkTarget{};
 }
 
+const char *StorageName(MTLStorageMode m) {
+  switch (m) {
+    case MTLStorageModeShared: return "shared";
+    case MTLStorageModePrivate: return "private";
+    case MTLStorageModeMemoryless: return "memoryless";
+    default: return "other";
+  }
+}
+
 // Sized exactly as asked; kept while the size stays, released (Video::Retire: after the GPU is done) otherwise.
-bool EnsureTarget(State &g, VideoState &s, VkTarget &t, uint32_t w, uint32_t h) {
+// build 9: on failure 'why' says which step failed and with what (descriptor, usage, storage), for perf.txt and the
+// overlay.
+bool EnsureTarget(State &g, VideoState &s, VkTarget &t, uint32_t w, uint32_t h, std::string &why) {
   if (t.texture && t.w == w && t.h == h)
     return true;
   FreeTarget(t);
-  const plume::RenderFormat format = plume::RenderFormat::R16G16B16A16_FLOAT;
-  // Storage + colour attachment usage give the MTLTexture ShaderWrite + RenderTarget (MetalFX's outputTextureUsage,
-  // MPS's destination).
-  t.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(
-      w, h, 1, format, plume::RenderTextureFlag::RENDER_TARGET | plume::RenderTextureFlag::UNORDERED_ACCESS));
-  if (!t.texture)
+  char buf[320];
+  if (w == 0 || h == 0 || w > g.max_dim || h > g.max_dim) {
+    std::snprintf(buf, sizeof(buf), "size %ux%u outside 1..%lu", w, h, (unsigned long)g.max_dim);
+    why = buf;
     return false;
+  }
+  const plume::RenderFormat format = plume::RenderFormat::R16G16B16A16_FLOAT;
+  // build 9 fix: plume's Vulkan back end maps RenderTextureFlag::STORAGE to VK_IMAGE_USAGE_STORAGE_BIT;
+  // UNORDERED_ACCESS is the D3D12 flag and is ignored there. Builds 7/8 passed only UNORDERED_ACCESS, so MoltenVK
+  // made the MTLTexture without MTLTextureUsageShaderWrite and the usage check below failed on every device
+  // ("could not allocate the output texture"). COLOR_ATTACHMENT -> RenderTarget, SAMPLED -> ShaderRead,
+  // STORAGE -> ShaderWrite: what MetalFX's outputTextureUsage and MPS's destination need.
+  t.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(
+      w, h, 1, format,
+      plume::RenderTextureFlag::RENDER_TARGET | plume::RenderTextureFlag::STORAGE |
+          plume::RenderTextureFlag::UNORDERED_ACCESS));
+  if (!t.texture || static_cast<plume::VulkanTexture *>(t.texture.get())->vk == VK_NULL_HANDLE) {
+    std::snprintf(buf, sizeof(buf), "vmaCreateImage %ux%u RGBA16F (color attachment|storage|sampled) failed", w, h);
+    why = buf;
+    FreeTarget(t);
+    return false;
+  }
   t.view = t.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(format));
   t.mtl = ExportTexture(g, t.texture.get());
-  if (!t.view || !t.mtl || !(t.mtl.usage & MTLTextureUsageShaderWrite)) {
+  if (!t.view || !t.mtl) {
+    std::snprintf(buf, sizeof(buf), "%s %ux%u", !t.view ? "no image view for" : "vkExportMetalObjectsEXT gave no "
+                                                                                  "MTLTexture for", w, h);
+    why = buf;
+    FreeTarget(t);
+    return false;
+  }
+  const MTLTextureUsage need = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+  if ((t.mtl.usage & need) != need) {
+    std::snprintf(buf, sizeof(buf), "MTLTexture %lux%lu format %lu usage 0x%lx lacks 0x%lx (storage %s)",
+                  (unsigned long)t.mtl.width, (unsigned long)t.mtl.height, (unsigned long)t.mtl.pixelFormat,
+                  (unsigned long)t.mtl.usage, (unsigned long)(need & ~t.mtl.usage), StorageName(t.mtl.storageMode));
+    why = buf;
     FreeTarget(t);
     return false;
   }
   t.slot = Video::AllocateTextureSlotLocked();
   if (t.slot == kInvalidDescriptor) {
+    why = "no free bindless texture slot";
     FreeTarget(t);
     return false;
   }
   Video::SetTextureSlotLocked(t.slot, t.texture.get(), t.view.get());
   t.w = w;
   t.h = h;
+  std::snprintf(buf, sizeof(buf), "output scaler texture %ux%u: MTLTexture format %lu usage 0x%lx storage %s", w, h,
+                (unsigned long)t.mtl.pixelFormat, (unsigned long)t.mtl.usage, StorageName(t.mtl.storageMode));
+  mk9::perf::Event("%s", buf);
+  mk9::hitch::Line(buf);
   return true;
 }
 
@@ -343,9 +391,13 @@ bool UpscaleForPresentLocked(VideoState &s, const PresentImage &image, uint32_t 
 
   // Textures for the stages in use; anything not in use is released.
   if (stage1) {
-    if (!EnsureTarget(g, s, g.output, out_w, out_h)) {
+    std::string why;
+    if (!EnsureTarget(g, s, g.output, out_w, out_h, why)) {
       FreeAll(g);
-      SetStatus(g, "Output scaler: could not allocate the output texture, plain scan-out");
+      // Not retried every frame: the same failure would repeat (and log) 60 times a second.
+      g.unavailable = true;
+      SetStatus(g, "Output scaler off: output texture " + std::to_string(out_w) + "x" + std::to_string(out_h) +
+                       " failed: " + why);
       return false;
     }
   } else {
@@ -362,9 +414,11 @@ bool UpscaleForPresentLocked(VideoState &s, const PresentImage &image, uint32_t 
       h /= 2;
       halves.emplace_back(w, h);
     }
-    if (!EnsureTarget(g, s, g.screen, target_w, target_h)) {
+    std::string why;
+    if (!EnsureTarget(g, s, g.screen, target_w, target_h, why)) {
       FreeAll(g);
-      SetStatus(g, "Output scaler: could not allocate the screen-size texture, plain scan-out");
+      g.unavailable = true;
+      SetStatus(g, "Output scaler off: screen-size texture failed: " + why);
       return false;
     }
     bool ok = g.halves && g.halves.count == halves.size();
@@ -395,16 +449,41 @@ bool UpscaleForPresentLocked(VideoState &s, const PresentImage &image, uint32_t 
 
   if (use_metalfx) {
     bool ok = false;
+    char fail[320] = "";
     if (@available(iOS 16.0, *)) {
-      ok = EnsureScaler(g, input, src_w, src_h, out_w, out_h) &&
-           (g.output.mtl.usage & ((id<MTLFXSpatialScaler>)g.scaler).outputTextureUsage) ==
-               ((id<MTLFXSpatialScaler>)g.scaler).outputTextureUsage;
+      if (!EnsureScaler(g, input, src_w, src_h, out_w, out_h)) {
+        std::snprintf(fail, sizeof(fail),
+                      "newSpatialScalerWithDevice: nil for input %ux%u format %lu -> output %ux%u RGBA16Float", src_w,
+                      src_h, (unsigned long)input.pixelFormat, out_w, out_h);
+      } else {
+        id<MTLFXSpatialScaler> sc = (id<MTLFXSpatialScaler>)g.scaler;
+        const MTLTextureUsage in_need = sc.colorTextureUsage, out_need = sc.outputTextureUsage;
+        if ((input.usage & in_need) != in_need) {
+          std::snprintf(fail, sizeof(fail), "frame texture usage 0x%lx lacks the scaler's colorTextureUsage 0x%lx",
+                        (unsigned long)input.usage, (unsigned long)in_need);
+        } else if ((g.output.mtl.usage & out_need) != out_need) {
+          std::snprintf(fail, sizeof(fail), "output usage 0x%lx lacks the scaler's outputTextureUsage 0x%lx",
+                        (unsigned long)g.output.mtl.usage, (unsigned long)out_need);
+        } else {
+          ok = true;
+          if (g.frames == 0 || g.last_config != "mfx") {
+            g.last_config = "mfx";
+            mk9::perf::Event("MetalFX spatial scaler made: %ux%u (format %lu, usage 0x%lx) -> %ux%u (usage 0x%lx, "
+                             "storage %s); scaler wants color 0x%lx, output 0x%lx",
+                             src_w, src_h, (unsigned long)input.pixelFormat, (unsigned long)input.usage, out_w, out_h,
+                             (unsigned long)g.output.mtl.usage, StorageName(g.output.mtl.storageMode),
+                             (unsigned long)in_need, (unsigned long)out_need);
+          }
+        }
+      }
     }
     if (!ok) {
       g.metalfx_failed = true;
       DropScaler(g);
-      REXLOG_WARN("[ios] MetalFX scaler {}x{} -> {}x{} could not be made; bilinear from now on", src_w, src_h, out_w,
-                  out_h);
+      REXLOG_WARN("[ios] MetalFX scaler {}x{} -> {}x{} could not be made ({}); bilinear from now on", src_w, src_h,
+                  out_w, out_h, fail);
+      mk9::perf::Event("MetalFX failed: %s; bilinear from now on", fail);
+      mk9::hitch::Line((std::string("[scaler] MetalFX failed: ") + fail).c_str());
       if (!g.mps_ok) {
         FreeAll(g);
         return false;
