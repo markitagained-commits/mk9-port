@@ -133,6 +133,8 @@ add_library(mk9_renut_gpu OBJECT
     "${CMAKE_SOURCE_DIR}/src/renut_engine/perf/frame_stats.cpp"
     # android-port (vc8): the built-in profiler (logs/perf.txt, logs/perf_samples.txt; on in the tester).
     "${CMAKE_SOURCE_DIR}/src/renut_engine/perf/mk9_perf.cpp"
+    # ios-port (build 9): the hitch logger (frames over mk9_hitch_log_ms into logs/perf.txt with what happened).
+    "${CMAKE_SOURCE_DIR}/src/renut_engine/perf/mk9_hitch.cpp"
     # sa2-nx: banjo-nx's SDK and generated-code pieces the renderer uses (the frame latency probe from futari-nx, the
     # store cards switched off), app-side here.
     "${CMAKE_SOURCE_DIR}/src/renut_engine/sa2_compat/frame_latency.cpp"

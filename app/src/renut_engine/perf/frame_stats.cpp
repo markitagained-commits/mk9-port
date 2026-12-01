@@ -4,6 +4,7 @@
 // one D3DDevice_Swap, its length the time between two.
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): the tester profiler (logs/perf.txt)
+#include "renut_engine/perf/mk9_hitch.h"  // ios-port (build 9): the hitch log
 
 #include <algorithm>
 #include <chrono>
@@ -97,6 +98,7 @@ void OnGpuFrame(double ms) {
 void OnRenderThreadFrame(double busy_ms) {
   banjo::renut_gpu::StatsRenderThreadFrame(busy_ms);
   mk9::perf::OnRenderFrame(busy_ms);
+  mk9::hitch::OnRenderFrame(busy_ms);  // ios-port (build 9): the hitch log's render-thread column
   // The profiler window (package 27): the render thread's frame ends with its present, so this is also the time
   // between two host presents ("Present"); one thread, as RecordHostPresent needs.
   banjo::profiler::SetRenderThreadMs(busy_ms);

@@ -19,9 +19,13 @@
 
 #include "sa2_capture.h"
 #include "renut_engine/gpu/sa2_renut_yield.h"
+#include "renut_engine/perf/mk9_hitch.h"  // ios-port (build 9)
 
 REXCVAR_DEFINE_BOOL(mk9_fps_log, true, "MK9", "Log the game's presented frames per second every 5 s");
-REXCVAR_DEFINE_INT32(mk9_hitch_log_ms, 0, "MK9", "Frames longer than this (ms) get a \"[hitch]\" line. 0 = off");
+REXCVAR_DEFINE_INT32(mk9_hitch_log_ms, 0, "MK9",
+                     "Frames longer than this (ms) get a \"[hitch]\" line in logs/perf.txt with what happened that "
+                     "frame (pipelines compiled, textures decoded, bytes uploaded, memory warnings, audio underruns). "
+                     "0 = off (iOS default 18)");
 
 std::atomic<uint64_t> g_mk9_game_frames{0};
 
@@ -91,6 +95,8 @@ void Report() {
   if (hitch_us && dt >= hitch_us) {
     REXLOG_INFO("[hitch] frame {} took {:.1f} ms", g_mk9_game_frames.load(std::memory_order_relaxed), dt / 1000.0);
   }
+  // ios-port (build 9): every frame (it resets the per-frame counters); writes a perf.txt line past the threshold.
+  if (hitch_us) mk9::hitch::OnGameFrame(dt, g_mk9_game_frames.load(std::memory_order_relaxed));
   ++window_frames;
   static FrameWindow log_window, overlay_window;
   static clock::time_point overlay_start = now;

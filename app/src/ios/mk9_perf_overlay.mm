@@ -10,6 +10,8 @@
  *           timestamps)
  *   line 4  (build 8) the output scaler: MetalFX / bilinear, render -> output, supersampling, screen size
  *   line 3  render resolution, memory footprint (what jetsam counts), thermal state, audio underruns (SDL output)
+ *   line 5  (build 9) hitches (frames over mk9_hitch_log_ms), pipelines compiled since start (render-thread stalls),
+ *           draws skipped while a pipeline compiled in the background, memory warnings
  * Reads atomics once a frame, formats ~3 short lines into a fixed buffer: no allocation per frame.
  */
 #include "ios/mk9_perf_overlay.h"
@@ -28,6 +30,7 @@
 
 #include "renut_engine/gpu/backend/metalfx_ios.h"
 #include "renut_engine/perf/mk9_perf.h"
+#include "renut_engine/perf/mk9_hitch.h"  // build 9
 
 REXCVAR_DEFINE_BOOL(mk9_perf_overlay, false, "MK9",
                     "iOS: performance overlay at the top of the screen (FPS, frame times, game/render/GPU ms, "
@@ -112,20 +115,27 @@ class PerfOverlayDialog final : public rex::ui::ImGuiDialog {
     // build 8: the output scaler (MetalFX / bilinear, render -> output -> screen, supersampling).
     char l4[256];
     std::snprintf(l4, sizeof(l4), "%s", renut::gpu::metalfx::StatusLine());
-    const char* lines[4] = {l1, l2, l3, l4};
+    // build 9: the hitch counters.
+    const mk9::hitch::Totals ht = mk9::hitch::GetTotals();
+    char l5[200];
+    std::snprintf(l5, sizeof(l5), "hitches >%u ms: %llu   pipelines compiled: %llu (stalls %llu)   async-skipped %llu%s",
+                  ht.threshold_ms, (unsigned long long)ht.hitches, (unsigned long long)ht.pipelines_built,
+                  (unsigned long long)ht.pipelines_stalled, (unsigned long long)ht.async_skips,
+                  ht.memory_warnings ? "   MEMORY WARNING" : "");
+    const char* lines[5] = {l1, l2, l3, l4, l5};
     float w = 0;
     for (const char* l : lines) w = std::max(w, font->CalcTextSizeA(size, 1e9f, 0.0f, l).x);
     const float pad = size * 0.4f, lh = size * 1.15f;
     // Top centre, below the touch pad's Back / Start (~ 62 + 46 of 1080 px from the top).
     const float x = (io.DisplaySize.x - w) * 0.5f;
     const float y = io.DisplaySize.y * 0.135f;
-    dl->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + w + pad, y + 4 * lh + pad),
+    dl->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + w + pad, y + 5 * lh + pad),
                       ImGui::GetColorU32(ImVec4(0, 0, 0, 0.62f)), pad);
     const ImU32 fps_color = fps >= 58 ? IM_COL32(90, 230, 90, 255)
                             : fps >= 45 ? IM_COL32(240, 210, 60, 255)
                                         : IM_COL32(240, 80, 70, 255);
     const ImU32 white = IM_COL32(255, 255, 255, 235);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
       dl->AddText(font, size, ImVec2(x, y + i * lh), i == 0 ? fps_color : white, lines[i]);
     }
   }
