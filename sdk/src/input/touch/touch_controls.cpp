@@ -9,6 +9,7 @@
 #include <rex/input/touch/touch_controls.h>
 
 #include "touch_geometry.h"
+#include "touch_layout.h"  // ios-port (build 9): the built-in layout's numbers and placement math
 
 #include <algorithm>
 #include <cctype>
@@ -194,34 +195,35 @@ std::vector<TouchControls::Control> TouchControls::DefaultLayout() {
     c.nr = r * k;
     return c;
   };
+  // ios-port (build 9): positions and sizes come from touch_layout.h (checked on the host by
+  // tools/tests/touch_layout_test.cpp for the iPhone XR and 16e: no overlaps, >= 44 pt hit circles, inside the safe area).
+  // touch_controls_movement = "both" shows the d-pad AND the stick: the d-pad sits in the bottom-left corner and the
+  // stick's resting place to its right; the stick still floats (a thumb landing anywhere on the left 45 % that is not on
+  // a button or the d-pad is the stick), and its base is drawn off the d-pad (layout::DrawnStickBase).
+  const bool both = REXCVAR_GET(touch_controls_movement) == "both";
+  layout::Spec specs[size_t(layout::Role::kCount)];
+  layout::DefaultSpecs(both, specs);
+  auto spec = [&](layout::Role role) -> const layout::Spec& { return specs[size_t(role)]; };
+  auto side_of = [](layout::Side s) {
+    return s == layout::Side::kRight ? HAnchor::kRight : s == layout::Side::kCenter ? HAnchor::kCenter : HAnchor::kLeft;
+  };
   Control stick;
   stick.kind = ControlKind::kFloatStick;
-  stick.side = HAnchor::kLeft;
-  stick.bottom = true;
-  stick.nx = 300 * k;  // resting place (drawn faint while no finger is on the stick)
-  stick.ny = 300 * k;
-  stick.nr = 140 * k;  // base radius: full deflection 140 px from where the thumb landed
-  stick.zone = 0.45f;  // any finger landing on the left 45 % of the screen (not on a button) is the stick
-  constexpr HAnchor R = HAnchor::kRight, C = HAnchor::kCenter;
-  // ios-port (build 7): touch_controls_movement = "both" shows the d-pad AND the stick at the same time, so they
-  // must not sit on top of each other: the d-pad goes into the bottom-left corner (a little smaller) and the stick's
-  // resting place moves to its right. The stick still floats (a thumb landing anywhere on the left 45 % that is not
-  // on the d-pad is the stick).
-  const bool both = REXCVAR_GET(touch_controls_movement) == "both";
-  if (both) {
-    stick.nx = 640 * k;
-    stick.ny = 330 * k;
-    stick.nr = 130 * k;
-  }
-  // android-port (vc10): the fixed 8-way d-pad (touch_controls_movement = dpad / both): big, bottom left, a finger on it
+  stick.side = side_of(spec(layout::Role::kStick).side);
+  stick.bottom = spec(layout::Role::kStick).bottom;
+  stick.nx = spec(layout::Role::kStick).x * k;
+  stick.ny = spec(layout::Role::kStick).y * k;
+  stick.nr = spec(layout::Role::kStick).r * k;
+  stick.zone = layout::kStickZone;
+  // android-port (vc10): the fixed 8-way d-pad (touch_controls_movement = dpad / both): bottom left, a finger on it
   // keeps it while sliding between directions (no lift between down and down-forward).
   Control dpad;
   dpad.kind = ControlKind::kDpad;
-  dpad.side = HAnchor::kLeft;
-  dpad.bottom = true;
-  dpad.nx = (both ? 235 : 270) * k;
-  dpad.ny = (both ? 235 : 270) * k;
-  dpad.nr = (both ? 155 : 175) * k;
+  dpad.side = side_of(spec(layout::Role::kDpad).side);
+  dpad.bottom = spec(layout::Role::kDpad).bottom;
+  dpad.nx = spec(layout::Role::kDpad).x * k;
+  dpad.ny = spec(layout::Role::kDpad).y * k;
+  dpad.nr = spec(layout::Role::kDpad).r * k;
   dpad.label = "D-pad";
   // A fighting button: its role (the MK9 action, drawn small) and the Xbox input its touch_map_* cvar names (drawn
   // big). A value that does not parse keeps MK9's default.
@@ -240,28 +242,36 @@ std::vector<TouchControls::Control> TouchControls::DefaultLayout() {
     c.label = label;
     return c;
   };
+  auto fight_at = [&](const char* role, const std::string& mapped, const char* fallback, uint32_t accent,
+                      layout::Role r) {
+    const layout::Spec& p = spec(r);
+    return fight(role, mapped, fallback, accent, side_of(p.side), p.bottom, p.x, p.y, p.r);
+  };
+  auto button_at = [&](const char* label, uint16_t buttons, layout::Role r) {
+    const layout::Spec& p = spec(r);
+    return button(label, "", 0, buttons, 0, side_of(p.side), p.bottom, p.x, p.y, p.r);
+  };
   return {
       stick,
       dpad,
       // Face buttons: the Xbox diamond, 168 px wide, 135 px from the diamond centre (23 px gaps), bottom right.
       // MK9 (360 default): X Front Punch, Y Back Punch, A Front Kick, B Back Kick.
-      fight("BP", REXCVAR_GET(touch_map_bp), "Y", 0xF2C230, R, true, 259, 394, 84),
-      fight("FP", REXCVAR_GET(touch_map_fp), "X", 0x3C8DE6, R, true, 394, 259, 84),
-      fight("BK", REXCVAR_GET(touch_map_bk), "B", 0xE5483F, R, true, 124, 259, 84),
-      fight("FK", REXCVAR_GET(touch_map_fk), "A", 0x5DC21E, R, true, 259, 124, 84),
+      fight_at("BP", REXCVAR_GET(touch_map_bp), "Y", 0xF2C230, layout::Role::kBP),
+      fight_at("FP", REXCVAR_GET(touch_map_fp), "X", 0x3C8DE6, layout::Role::kFP),
+      fight_at("BK", REXCVAR_GET(touch_map_bk), "B", 0xE5483F, layout::Role::kBK),
+      fight_at("FK", REXCVAR_GET(touch_map_fk), "A", 0x5DC21E, layout::Role::kFK),
       // Block (RT): big, left of the diamond, low. Enhanced specials = the special's last button + Block, so Block
       // sits next to the diamond for a two-thumb (or slide) press.
-      fight("BLOCK", REXCVAR_GET(touch_map_block), "RT", 0, R, true, 610, 150, 100),
-      // vc10: MK9's 360 default is RB Throw, LB Tag, LT Flip Stance (vc7-vc9 had LB labelled THROW, RB FLIP and LT
-      // ENH: Throw sent Tag). Throw keeps the place the THROW button had.
-      fight("THROW", REXCVAR_GET(touch_map_throw), "RB", 0, R, true, 440, 520, 62),
-      fight("FLIP", REXCVAR_GET(touch_map_flip), "LT", 0, R, true, 640, 380, 62),
-      fight("TAG", REXCVAR_GET(touch_map_tag), "LB", 0, R, true, 100, 540, 62),
+      fight_at("BLOCK", REXCVAR_GET(touch_map_block), "RT", 0, layout::Role::kBlock),
+      // vc10: MK9's 360 default is RB Throw, LB Tag, LT Flip Stance.
+      fight_at("THROW", REXCVAR_GET(touch_map_throw), "RB", 0, layout::Role::kThrow),
+      fight_at("FLIP", REXCVAR_GET(touch_map_flip), "LT", 0, layout::Role::kFlip),
+      fight_at("TAG", REXCVAR_GET(touch_map_tag), "LB", 0, layout::Role::kTag),
       // Both triggers in one tap (MK9's X-ray input on the 360 pad: Flip Stance + Block, with a full meter).
-      fight("X-RAY", REXCVAR_GET(touch_map_xray), "LT+RT", 0, R, true, 270, 650, 50),
+      fight_at("X-RAY", REXCVAR_GET(touch_map_xray), "LT+RT", 0, layout::Role::kXray),
       // Menu buttons, small, top centre.
-      button("Back", "", 0, X_INPUT_GAMEPAD_BACK, 0, C, false, -95, 62, 46),
-      button("Start", "", 0, X_INPUT_GAMEPAD_START, 0, C, false, 95, 62, 46),
+      button_at("Back", X_INPUT_GAMEPAD_BACK, layout::Role::kBack),
+      button_at("Start", X_INPUT_GAMEPAD_START, layout::Role::kStart),
   };
 }
 
@@ -312,18 +322,17 @@ float TouchControls::LayoutWidth() {
 void TouchControls::RecomputeLocked() {
   const float h = height_;
   const float s = applied_scale_ > 0 ? applied_scale_ : 1.0f;
-  const float left = inset_l_, right = width_ - inset_r_, top = inset_t_, bottom = height_ - inset_b_;
+  const layout::SafeArea safe{inset_l_, inset_t_, width_ - inset_r_, height_ - inset_b_};
   for (auto& c : controls_) {
-    // Offsets scale away from the edge the control is anchored to, so a bigger pad grows inwards.
-    const float ox = c.nx * h * s, oy = c.ny * h * s;
-    switch (c.side) {
-      case HAnchor::kLeft: c.x = left + ox; break;
-      case HAnchor::kRight: c.x = right - ox; break;
-      case HAnchor::kCenter: c.x = (left + right) * 0.5f + ox; break;
-    }
-    c.y = c.bottom ? bottom - oy : top + oy;
-    c.r = c.nr * h * s;
-    c.zone_right = c.kind == ControlKind::kFloatStick ? std::max(left + c.r, c.zone * width_) : 0;
+    // Offsets scale away from the edge the control is anchored to, so a bigger pad grows inwards (touch_layout.h).
+    const layout::Side side = c.side == HAnchor::kRight    ? layout::Side::kRight
+                              : c.side == HAnchor::kCenter ? layout::Side::kCenter
+                                                           : layout::Side::kLeft;
+    const layout::Placed p = layout::Place(side, c.bottom, c.nx, c.ny, c.nr, h, s, safe);
+    c.x = p.x;
+    c.y = p.y;
+    c.r = p.r;
+    c.zone_right = c.kind == ControlKind::kFloatStick ? std::max(safe.left + c.r, c.zone * width_) : 0;
   }
   ClearFingersLocked();
 }
@@ -340,9 +349,11 @@ int TouchControls::ButtonAt(float x, float y) const {
     const float d = std::sqrt(dx * dx + dy * dy) / c.r;
     // ios-port (build 7): with the stick shown too ("both"), the d-pad's catch area is smaller (1.3 radii) so the
     // stick keeps the space right of and above it.
+    // ios-port (build 9): the reaches are touch_layout.h's (buttons 1.12: the diamond's hit circles do not overlap).
     const float reach = c.kind == ControlKind::kDpad
-                            ? (REXCVAR_GET(touch_controls_movement) == "both" ? 1.3f : 1.6f)
-                            : c.kind == ControlKind::kStick ? 1.6f : 1.2f;
+                            ? (REXCVAR_GET(touch_controls_movement) == "both" ? layout::kDpadReachBoth
+                                                                              : layout::kDpadReachAlone)
+                            : c.kind == ControlKind::kStick ? layout::kStickReach : layout::kButtonReach;
     if (d <= reach && (best < 0 || d < best_d)) {
       best = int(i);
       best_d = d;
@@ -590,6 +601,16 @@ void TouchControls::DrawItems(DrawList& out) {
   out.count = 0;
   if (!VisibleLocked() || height_ <= 0) return;
   const float safe_l = inset_l_, safe_r = width_ - inset_r_, safe_t = inset_t_, safe_b = height_ - inset_b_;
+  // ios-port (build 9): the d-pad the floating stick's base keeps clear of.
+  bool dpad_shown = false;
+  layout::Placed dpad_placed{0, 0, 0};
+  for (const Control& c : controls_) {
+    if (c.kind == ControlKind::kDpad && MovementShows(c.kind) && c.r > 0) {
+      dpad_shown = true;
+      dpad_placed = layout::Placed{c.x, c.y, c.r};
+      break;
+    }
+  }
   for (size_t i = 0; i < controls_.size() && out.count < out.items.size(); ++i) {
     const Control& c = controls_[i];
     if (!MovementShows(c.kind)) continue;  // vc10: touch_controls_movement
@@ -601,9 +622,11 @@ void TouchControls::DrawItems(DrawList& out) {
       if (c.kind == ControlKind::kFloatStick) {
         if (any) continue;  // one base drawn (a second finger in the zone is the same stick)
         any = true;
-        // The base is drawn inside the safe area; the knob keeps its offset from the real centre.
-        const float bx = std::clamp(f.cx, safe_l + c.r, std::max(safe_l + c.r, safe_r - c.r));
-        const float by = std::clamp(f.cy, safe_t + c.r, std::max(safe_t + c.r, safe_b - c.r));
+        // The base is drawn inside the safe area and (build 9) off the d-pad; the knob keeps its offset from the
+        // real centre.
+        float bx = 0, by = 0;
+        layout::DrawnStickBase(f.cx, f.cy, c.r, layout::SafeArea{safe_l, safe_t, safe_r, safe_b}, dpad_shown,
+                               dpad_placed, layout::kStickDpadGapUnits / 1080.0f * height_, bx, by);
         float kx = f.x - f.cx, ky = f.y - f.cy;
         const float len = std::sqrt(kx * kx + ky * ky);
         if (len > c.r && len > 0) {

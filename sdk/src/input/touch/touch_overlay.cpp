@@ -100,18 +100,32 @@ void TouchOverlayDialog::OnDraw(ImGuiIO& io) {
         dl->AddCircleFilled(ImVec2(d.knob_x * k, d.knob_y * k), r * 0.45f, d.pressed ? fill_on : ring, 32);
         break;
       case ControlKind::kDpad: {
-        const float arm = r, w = r * 0.36f;
+        // ios-port (build 9): the buttons' style (dark translucent fill, white ring, white fill when held), a faint
+        // disc behind the cross so the 8-way area reads as one control, the held arms lit (a diagonal lights both of
+        // its arms plus a dot in the corner between them), the ring brighter while a finger is on it.
+        const float arm = r, w = r * 0.36f, round = std::max(3.0f, w * 0.35f);
+        dl->AddCircleFilled(c, r * 1.02f, Rgba(0.08f, 0.08f, 0.08f, a * (d.pressed ? 0.40f : 0.28f)), 48);
+        dl->AddCircle(c, r * 1.02f, d.pressed ? ring_on : Rgba(1, 1, 1, a * 0.55f), 48, line * 0.8f);
         struct Arm { uint16_t bit; ImVec2 a, b; } arms[] = {
-            {X_INPUT_GAMEPAD_DPAD_UP, ImVec2(c.x - w, c.y - arm), ImVec2(c.x + w, c.y - w)},
-            {X_INPUT_GAMEPAD_DPAD_DOWN, ImVec2(c.x - w, c.y + w), ImVec2(c.x + w, c.y + arm)},
-            {X_INPUT_GAMEPAD_DPAD_LEFT, ImVec2(c.x - arm, c.y - w), ImVec2(c.x - w, c.y + w)},
-            {X_INPUT_GAMEPAD_DPAD_RIGHT, ImVec2(c.x + w, c.y - w), ImVec2(c.x + arm, c.y + w)},
+            {X_INPUT_GAMEPAD_DPAD_UP, ImVec2(c.x - w, c.y - arm * 0.92f), ImVec2(c.x + w, c.y - w)},
+            {X_INPUT_GAMEPAD_DPAD_DOWN, ImVec2(c.x - w, c.y + w), ImVec2(c.x + w, c.y + arm * 0.92f)},
+            {X_INPUT_GAMEPAD_DPAD_LEFT, ImVec2(c.x - arm * 0.92f, c.y - w), ImVec2(c.x - w, c.y + w)},
+            {X_INPUT_GAMEPAD_DPAD_RIGHT, ImVec2(c.x + w, c.y - w), ImVec2(c.x + arm * 0.92f, c.y + w)},
         };
         dl->AddRectFilled(ImVec2(c.x - w, c.y - w), ImVec2(c.x + w, c.y + w), fill);
         for (const auto& ar : arms) {
-          dl->AddRectFilled(ar.a, ar.b, (d.dpad_bits & ar.bit) ? fill_on : fill, 4.0f);
-          dl->AddRect(ar.a, ar.b, ring, 4.0f, 0, 1.5f);
+          const bool on = (d.dpad_bits & ar.bit) != 0;
+          dl->AddRectFilled(ar.a, ar.b, on ? fill_on : fill, round);
+          dl->AddRect(ar.a, ar.b, on ? ring_on : ring, round, 0, on ? line * 1.4f : line * 0.7f);
         }
+        const bool horiz = (d.dpad_bits & (X_INPUT_GAMEPAD_DPAD_LEFT | X_INPUT_GAMEPAD_DPAD_RIGHT)) != 0;
+        const bool vert = (d.dpad_bits & (X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_DPAD_DOWN)) != 0;
+        if (horiz && vert) {
+          const float sx = (d.dpad_bits & X_INPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f : -1.0f;
+          const float sy = (d.dpad_bits & X_INPUT_GAMEPAD_DPAD_DOWN) ? 1.0f : -1.0f;
+          dl->AddCircleFilled(ImVec2(c.x + sx * r * 0.58f, c.y + sy * r * 0.58f), w * 0.55f, fill_on, 20);
+        }
+        dl->AddCircleFilled(c, w * 0.45f, Rgba(1, 1, 1, a * (d.pressed ? 0.9f : 0.35f)), 20);  // hub / dead zone
         break;
       }
       case ControlKind::kButton:
