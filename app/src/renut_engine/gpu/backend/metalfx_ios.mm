@@ -29,6 +29,7 @@
 #include "renut_engine/gpu/backend/metalfx_ios.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -105,8 +106,11 @@ State &G() {
 // A fixed buffer for StatusLine (read by the performance overlay on another thread: at worst a torn line, never a
 // dangling pointer).
 char g_status_line[256] = "Output scaler: not used yet";
+std::atomic<bool> g_metalfx_on{false};  // build 9: the scaler ran on the last scaled frame (compact overlay)
 
 void SetStatus(State &g, const std::string &line) {
+  if (line.rfind("MetalFX: ON", 0) != 0)
+    g_metalfx_on.store(false, std::memory_order_relaxed);
   if (g.status != line) {
     g.status = line;
     std::snprintf(g_status_line, sizeof(g_status_line), "%s", line.c_str());
@@ -272,6 +276,10 @@ bool Init(State &g, VideoState &s) {
   REXLOG_WARN("[ios] Output scaler on {}: MetalFX spatial {}, MPS {}, max texture {}", [g.device.name UTF8String],
               g.metalfx_ok ? "supported" : "not supported (needs iOS 16 and supportsDevice:)",
               g.mps_ok ? "yes" : "no", (unsigned long)g.max_dim);
+  mk9::perf::Event("output scaler: GPU %s, [MTLFXSpatialScalerDescriptor supportsDevice:] %s, MPS %s, ios_upscaler %s, "
+                   "ios_output_resolution %s",
+                   [g.device.name UTF8String], g.metalfx_ok ? "YES" : "NO", g.mps_ok ? "yes" : "no",
+                   REXCVAR_GET(ios_upscaler).c_str(), REXCVAR_GET(ios_output_resolution).c_str());
   return true;
 }
 
@@ -551,9 +559,11 @@ bool UpscaleForPresentLocked(VideoState &s, const PresentImage &image, uint32_t 
                   plume::RenderTextureBarrier(shown.texture.get(), plume::RenderTextureLayout::SHADER_READ));
     shown.layout = plume::RenderTextureLayout::SHADER_READ;
   }
-  std::snprintf(line, sizeof(line), "%s %ux%u -> %ux%u%s, screen %ux%u", metalfx_now ? "MetalFX spatial" : "Bilinear",
-                src_w, src_h, out_w, out_h, supersample ? ", supersampled (box) to the screen" : "", target_w,
-                target_h);
+  // build 9 (owner's wording): "MetalFX: ON in WxH -> out WxH" when the scaler ran this frame.
+  std::snprintf(line, sizeof(line), "%s in %ux%u -> out %ux%u%s, screen %ux%u",
+                metalfx_now ? "MetalFX: ON" : "MetalFX: OFF, bilinear", src_w, src_h, out_w, out_h,
+                supersample ? ", supersampled (box) to the screen" : "", target_w, target_h);
+  g_metalfx_on.store(metalfx_now, std::memory_order_relaxed);
   std::string full = line;
   if (!metalfx_now && want_metalfx)
     full += std::string(" (MetalFX: ") + (why_not_metalfx[0] ? why_not_metalfx : "failed") + ")";
@@ -568,6 +578,10 @@ bool UpscaleForPresentLocked(VideoState &s, const PresentImage &image, uint32_t 
   out.source_width = shown.w;
   out.source_height = shown.h;
   return true;
+}
+
+bool MetalFxOn() {
+  return g_metalfx_on.load(std::memory_order_relaxed);
 }
 
 const char *StatusLine() {

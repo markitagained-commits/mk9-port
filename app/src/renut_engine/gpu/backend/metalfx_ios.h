@@ -36,5 +36,8 @@ bool UpscaleForPresentLocked(VideoState &s, const PresentImage &image, uint32_t 
 // supersampling path, or why MetalFX is not used.
 const char *StatusLine();
 
+// build 9: the MetalFX scaler ran on the last frame (the compact overlay's "MFX on").
+bool MetalFxOn();
+
 } // namespace metalfx
 } // namespace renut::gpu

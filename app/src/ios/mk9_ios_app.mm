@@ -227,16 +227,19 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
                                       @"or just one of them."
                                  size:13
                                  bold:NO];
-  self.perfOverlay = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"On" ]];
+  // build 9: Off / Compact (one line in the top-left corner; long-press it in game to expand) / Full.
+  self.perfOverlay = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"Compact", @"Full" ]];
   // build 9 (test builds, owner): the performance overlay is switched on once, so the next recordings show the
   // scaler, thermal state, FPS / presents, frame times and audio underruns; the switch still turns it off.
   if (![d boolForKey:@"MK9PerfOverlayOnceB9"]) {
     [d setBool:YES forKey:@"MK9PerfOverlay"];
     [d setBool:YES forKey:@"MK9PerfOverlayOnceB9"];
   }
-  self.perfOverlay.selectedSegmentIndex = [d boolForKey:@"MK9PerfOverlay"] ? 1 : 0;
-  UILabel *perfNote = [self label:@"Performance overlay: FPS, frame times, game / render / GPU ms, memory, heat and "
-                                  @"audio underruns at the top of the screen (also writes logs/perf.txt)."
+  self.perfOverlay.selectedSegmentIndex =
+      ![d boolForKey:@"MK9PerfOverlay"] ? 0 : ([[d stringForKey:@"MK9PerfOverlayMode"] isEqualToString:@"full"] ? 2 : 1);
+  UILabel *perfNote = [self label:@"Performance overlay, top-left corner. Compact: FPS, frame ms, MetalFX, thermal state; "
+                                  @"long-press it in game for the full view (game / render / GPU ms, memory, CPU, audio "
+                                  @"underruns, hitches). Also writes logs/perf.txt."
                              size:13
                              bold:NO];
   self.recordAudio = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"Record on this launch" ]];
@@ -352,7 +355,8 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
   [d setObject:kOutputs[NSUInteger(std::max<NSInteger>(0, self.output.selectedSegmentIndex))] forKey:@"MK9Output"];
   [d setObject:kBudgets[NSUInteger(std::max<NSInteger>(0, self.budget.selectedSegmentIndex))] forKey:@"MK9GpuBudget"];
   [d setObject:kMovements[NSUInteger(std::max<NSInteger>(0, self.movement.selectedSegmentIndex))] forKey:@"MK9Movement"];
-  [d setBool:self.perfOverlay.selectedSegmentIndex == 1 forKey:@"MK9PerfOverlay"];
+  [d setBool:self.perfOverlay.selectedSegmentIndex >= 1 forKey:@"MK9PerfOverlay"];
+  [d setObject:self.perfOverlay.selectedSegmentIndex == 2 ? @"full" : @"compact" forKey:@"MK9PerfOverlayMode"];
   self.recordAudioThisLaunch = self.recordAudio.selectedSegmentIndex == 1;  // one launch only, never stored
   self.done = YES;
 }
@@ -523,6 +527,8 @@ extern "C" void rex_ios_prelaunch(std::vector<std::string> *extra_args) {
     if ([d boolForKey:@"MK9PerfOverlay"]) {
       extra_args->push_back("--mk9_perf_overlay=true");
       extra_args->push_back("--mk9_perf=1");
+      NSString *mode = [d stringForKey:@"MK9PerfOverlayMode"] ?: @"compact";
+      extra_args->push_back(std::string("--mk9_perf_overlay_mode=") + mode.UTF8String);
     } else {
       extra_args->push_back("--mk9_perf_overlay=false");
     }
