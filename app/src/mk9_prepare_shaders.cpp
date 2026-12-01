@@ -14,7 +14,7 @@
 #include <rex/logging.h>
 #include <rex/ui/imgui_dialog.h>
 
-#include "renut_engine/gpu/render/pipeline.h"
+#include "renut_engine/gpu/render/pipeline_prepare.h"  // not pipeline.h: plume is the renderer target's
 #include "renut_engine/perf/mk9_hitch.h"
 #include "renut_engine/perf/mk9_perf.h"
 
