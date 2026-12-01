@@ -228,6 +228,12 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
                                  size:13
                                  bold:NO];
   self.perfOverlay = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"On" ]];
+  // build 9 (test builds, owner): the performance overlay is switched on once, so the next recordings show the
+  // scaler, thermal state, FPS / presents, frame times and audio underruns; the switch still turns it off.
+  if (![d boolForKey:@"MK9PerfOverlayOnceB9"]) {
+    [d setBool:YES forKey:@"MK9PerfOverlay"];
+    [d setBool:YES forKey:@"MK9PerfOverlayOnceB9"];
+  }
   self.perfOverlay.selectedSegmentIndex = [d boolForKey:@"MK9PerfOverlay"] ? 1 : 0;
   UILabel *perfNote = [self label:@"Performance overlay: FPS, frame times, game / render / GPU ms, memory, heat and "
                                   @"audio underruns at the top of the screen (also writes logs/perf.txt)."

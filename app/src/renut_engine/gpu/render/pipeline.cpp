@@ -1019,6 +1019,9 @@ void PrebuildWorker() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
   banjo::renut_gpu::OnPrebuildWorkerStart();  // banjo-nx: its core and priority on the Switch
+#if defined(__APPLE__)
+  pthread_setname_np("mk9 pipeline");  // build 9: the overlay's per-thread CPU
+#endif
   t_pipeline_worker = true;                    // ios-port (build 9)
   std::unique_lock lock(g_prebuild.mutex);
   for (;;) {

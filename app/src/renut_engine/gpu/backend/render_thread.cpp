@@ -9,6 +9,10 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #include <fmt/format.h>
 #include <string>
 #include <rex/frame_latency.h>
@@ -258,6 +262,11 @@ void Run() {
   }
 #if defined(_WIN32)
   SetThreadDescription(GetCurrentThread(), L"renut render");
+#elif defined(__APPLE__)
+  // build 9: named for the overlay's / breadcrumb's per-thread CPU, and on a performance core first: the frame's
+  // recording finishes sooner and the core idles longer (race to idle) instead of a slow core busy for the frame.
+  pthread_setname_np("mk9 render");
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
   banjo::renut_gpu::OnRenderThreadStart();  // banjo-nx: its core and priority on the Switch
   t_render_thread = true;

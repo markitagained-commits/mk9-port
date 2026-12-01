@@ -16,6 +16,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 #include <xxhash.h>
 #include <fmt/format.h>
@@ -492,6 +496,10 @@ class RowPool {
   }
 
   void Loop() {
+#if defined(__APPLE__)
+    pthread_setname_np("mk9 decode");  // build 9: the overlay's per-thread CPU
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     uint64_t seen = 0;
     for (;;) {
       {

@@ -31,6 +31,7 @@
 #include "renut_engine/gpu/backend/metalfx_ios.h"
 #include "renut_engine/perf/mk9_perf.h"
 #include "renut_engine/perf/mk9_hitch.h"  // build 9
+#include "ios/mk9_ios_watch.h"            // build 9: CPU %, presents/s, thermal state name
 
 REXCVAR_DEFINE_BOOL(mk9_perf_overlay, false, "MK9",
                     "iOS: performance overlay at the top of the screen (FPS, frame times, game/render/GPU ms, "
@@ -63,12 +64,14 @@ class PerfOverlayDialog final : public rex::ui::ImGuiDialog {
                               KERN_SUCCESS
                           ? int(info.phys_footprint >> 20)
                           : -1;
+      // build 9: iOS's own names for NSProcessInfo.thermalState (builds 7/8 showed "HOT (throttling)" for
+      // serious; iOS does not say whether it is throttling, only how hot it is).
       switch (NSProcessInfo.processInfo.thermalState) {
-        case NSProcessInfoThermalStateNominal: thermal_ = "cool"; break;
-        case NSProcessInfoThermalStateFair: thermal_ = "warm"; break;
-        case NSProcessInfoThermalStateSerious: thermal_ = "HOT (throttling)"; break;
-        case NSProcessInfoThermalStateCritical: thermal_ = "CRITICAL"; break;
-        default: thermal_ = "?"; break;
+        case NSProcessInfoThermalStateNominal: thermal_ = "thermal nominal"; break;
+        case NSProcessInfoThermalStateFair: thermal_ = "thermal fair"; break;
+        case NSProcessInfoThermalStateSerious: thermal_ = "thermal SERIOUS"; break;
+        case NSProcessInfoThermalStateCritical: thermal_ = "thermal CRITICAL"; break;
+        default: thermal_ = "thermal ?"; break;
       }
     }
 
@@ -79,7 +82,13 @@ class PerfOverlayDialog final : public rex::ui::ImGuiDialog {
     const float fps = live.fps > 0 ? live.fps : (avg_ms > 0 ? 1000.0f / avg_ms : 0.0f);
 
     char l1[128], l2[160], l3[200];
-    std::snprintf(l1, sizeof(l1), "%.0f FPS   frame %.1f ms   1%% low %.0f   >36 ms: %d", fps, avg_ms, low1, over36);
+    // build 9: game frames (content) and swap chain presents counted apart; the display refreshes at 60 Hz either way
+    // (FIFO keeps the last image up until the next present).
+    {
+      const mk9::ios::watch::Live w = mk9::ios::watch::Get();
+      std::snprintf(l1, sizeof(l1), "%.0f FPS (presents %.0f/s)   frame %.1f ms   1%% low %.0f   >36 ms: %d", fps,
+                    w.presents_per_s, avg_ms, low1, over36);
+    }
     if (mk9::perf::Running() && live.fps > 0) {
       const float gpu = live.gpu_ms;
       const char* limit = "on pace";
@@ -106,8 +115,9 @@ class PerfOverlayDialog final : public rex::ui::ImGuiDialog {
     } else {
       std::snprintf(res, sizeof(res), "-");
     }
-    std::snprintf(l3, sizeof(l3), "render %s   RAM %d MB   %s   audio underruns %llu", res, footprint_mb_, thermal_,
-                  (unsigned long long)audio.frames_silence);
+    const mk9::ios::watch::Live wl = mk9::ios::watch::Get();
+    std::snprintf(l3, sizeof(l3), "render %s   RAM %d MB (%d free)   %s   CPU %d%%   audio underruns %llu", res,
+                  footprint_mb_, wl.available_mb, thermal_, wl.cpu_total_pct, (unsigned long long)audio.frames_silence);
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
@@ -122,20 +132,26 @@ class PerfOverlayDialog final : public rex::ui::ImGuiDialog {
                   ht.threshold_ms, (unsigned long long)ht.hitches, (unsigned long long)ht.pipelines_built,
                   (unsigned long long)ht.pipelines_stalled, (unsigned long long)ht.async_skips,
                   ht.memory_warnings ? "   MEMORY WARNING" : "");
-    const char* lines[5] = {l1, l2, l3, l4, l5};
+    // build 9: the busiest threads (% of one core) and the phase.
+    char l6[200];
+    {
+      const mk9::ios::watch::Live w = mk9::ios::watch::Get();
+      std::snprintf(l6, sizeof(l6), "%s   |   %s", mk9::hitch::Phase(), w.top_threads[0] ? w.top_threads : "-");
+    }
+    const char* lines[6] = {l1, l2, l3, l4, l5, l6};
     float w = 0;
     for (const char* l : lines) w = std::max(w, font->CalcTextSizeA(size, 1e9f, 0.0f, l).x);
     const float pad = size * 0.4f, lh = size * 1.15f;
     // Top centre, below the touch pad's Back / Start (~ 62 + 46 of 1080 px from the top).
     const float x = (io.DisplaySize.x - w) * 0.5f;
     const float y = io.DisplaySize.y * 0.135f;
-    dl->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + w + pad, y + 5 * lh + pad),
+    dl->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + w + pad, y + 6 * lh + pad),
                       ImGui::GetColorU32(ImVec4(0, 0, 0, 0.62f)), pad);
     const ImU32 fps_color = fps >= 58 ? IM_COL32(90, 230, 90, 255)
                             : fps >= 45 ? IM_COL32(240, 210, 60, 255)
                                         : IM_COL32(240, 80, 70, 255);
     const ImU32 white = IM_COL32(255, 255, 255, 235);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
       dl->AddText(font, size, ImVec2(x, y + i * lh), i == 0 ? fps_color : white, lines[i]);
     }
   }

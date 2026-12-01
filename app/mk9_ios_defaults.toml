@@ -42,6 +42,10 @@ banjo_renut_textures_reserve_mb = 96
 # frame every 5.333 ms, as the console does.
 audio_sdl_pump = true
 audio_sdl_pump_queue = 6
+# build 9: 256-sample device buffers (one game frame per CoreAudio callback instead of 4 at once); the pump runs as a
+# real-time (time-constraint) thread and asks again for ticks it woke up late for. Silence before the game's first
+# audio frame is no longer counted as underruns.
+audio_sdl_device_frames = 256
 
 # ios-port (build 7): on-screen d-pad AND floating stick at the same time (launcher "Movement" can change it).
 touch_controls_movement = "both"
@@ -63,3 +67,6 @@ mk9_hitch_log_ms = 18
 # The 60 fps cap kept by FIFO at the display's refresh (60 Hz on iPhones) instead of a sleep timer that drifts
 # against it; the timer stays for a display faster than the cap.
 mk9_pace_mode = "auto"
+# MK9 asks for 30 fps (presentation interval TWO) in its real-time cinematics; pacing those at 60 is experimental
+# (animation / audio sync at 60 not verified on a device). perf.txt logs every interval change.
+mk9_interval_two_as_one = false
