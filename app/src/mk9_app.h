@@ -41,6 +41,7 @@
 #if REX_PLATFORM_IOS
 #include "ios/mk9_perf_overlay.h"  // ios-port (build 7)
 #include "mk9_prepare_shaders.h"   // ios-port (build 9)
+#include "ios/mk9_ios_watch.h"     // ios-port (build 9): breadcrumb, thermal / lifecycle log
 #endif
 
 #if REX_PLATFORM_ANDROID
@@ -165,6 +166,7 @@ class Mk9App : public rex::ReXApp {
     if (banjo::renut_gpu::Active()) {
       const bool started = renut::gpu::StartRenderer(app_context(), [this] { return imgui_drawer(); });
 #if REX_PLATFORM_IOS
+      mk9::ios::watch::Start();  // build 9: reports the previous run, then the 1 s breadcrumb
       // ios-port (build 9): every listed pipeline built before the game starts, with a progress screen (drawn by the
       // overlay pump); the setup resumes on the UI thread once they are done.
       if (started && mk9::prepare::Enabled()) {

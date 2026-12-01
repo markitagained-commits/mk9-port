@@ -61,6 +61,8 @@ function(rexglue_ios_configure_target target_name)
         "-framework UniformTypeIdentifiers"
         # build 8: MPSImageBilinearScale for the output-resolution / supersampling passes (metalfx_ios.mm).
         "-framework MetalPerformanceShaders"
+        # build 9: MetricKit crash / exit reports (app/src/ios/mk9_ios_watch.mm).
+        "-framework MetricKit"
         # MetalFX exists from iOS 16; weak so the app still starts on iOS 15 (the scaler is then never created).
         "-weak_framework MetalFX")
 
