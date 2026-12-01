@@ -40,6 +40,7 @@
 
 #if REX_PLATFORM_IOS
 #include "ios/mk9_perf_overlay.h"  // ios-port (build 7)
+#include "mk9_prepare_shaders.h"   // ios-port (build 9)
 #endif
 
 #if REX_PLATFORM_ANDROID
@@ -161,7 +162,23 @@ class Mk9App : public rex::ReXApp {
   }
   std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& defaults,
                                                  std::function<void(rex::PathConfig)> resume) override {
-    if (banjo::renut_gpu::Active()) renut::gpu::StartRenderer(app_context(), [this] { return imgui_drawer(); });
+    if (banjo::renut_gpu::Active()) {
+      const bool started = renut::gpu::StartRenderer(app_context(), [this] { return imgui_drawer(); });
+#if REX_PLATFORM_IOS
+      // ios-port (build 9): every listed pipeline built before the game starts, with a progress screen (drawn by the
+      // overlay pump); the setup resumes on the UI thread once they are done.
+      if (started && mk9::prepare::Enabled()) {
+        mk9::prepare::Start(imgui_drawer(), [this, defaults, resume = std::move(resume)]() mutable {
+          app_context().CallInUIThreadDeferred([defaults, resume = std::move(resume)]() mutable {
+            mk9::prepare::Finish();
+            resume(defaults);
+          });
+        });
+        return std::nullopt;
+      }
+#endif
+      (void)started;
+    }
     return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
   }
 #endif

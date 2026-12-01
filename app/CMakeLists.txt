@@ -116,6 +116,8 @@ if(IOS)
     list(APPEND MK9_SOURCES src/ios/mk9_ios_app.mm)
     # ios-port (build 7): the on-screen performance overlay (mk9_perf_overlay, the launcher's switch).
     list(APPEND MK9_SOURCES src/ios/mk9_perf_overlay.mm)
+    # ios-port (build 9): the "Preparing shaders" screen between the launcher and the game (mk9_prepare_shaders).
+    list(APPEND MK9_SOURCES src/mk9_prepare_shaders.cpp)
 endif()
 
 # Diagnostic builds only (temporary hooks generated under out/diag): extra sources, empty by default.

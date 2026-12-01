@@ -16,6 +16,8 @@
  */
 #pragma once
 
+#include <atomic>
+
 #include <cstdint>
 
 #include <plume_render_interface.h>
@@ -137,6 +139,16 @@ void StopPipelinePrebuild();
 
 // The game made a shader object of this cache entry (any thread, any time).
 void PipelineShaderLoaded(const ShaderCacheEntry *entry);
+
+// ios-port (build 9): the "Preparing shaders" step: every listed pipeline (this device's list and the shipped seed)
+// built before the game starts, on every core. Blocking; call after StartPipelinePrebuild from a thread that is not the
+// render thread. 'progress' is updated as it goes (any thread may read it).
+struct PrepareProgress {
+  std::atomic<uint32_t> total{0}, done{0}, kept{0}, released{0}, failed{0}, threads{0}, own{0}, seed{0};
+  std::atomic<double> seconds{0};
+  std::atomic<bool> finished{false};
+};
+void PreparePipelines(PrepareProgress &progress);
 
 // For the memory report: pipelines the draws use, pipelines built ahead from
 // the list that no draw has asked for yet (all of them stay built), and listed

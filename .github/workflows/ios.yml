@@ -224,6 +224,10 @@ jobs:
           otool -l "$app/MK9" > "$RUNNER_TEMP/mk9.lc"; grep -A3 'sectname __objc_catlist' "$RUNNER_TEMP/mk9.lc" || true
           mkdir -p ipa/Payload
           cp -R "$app" ipa/Payload/
+          # build 9: the shipped pipeline list (shader hashes + render state, no game code) as the seed of the
+          # "Preparing shaders" screen (renut_pipeline_seed; pipeline.cpp LoadList).
+          python3 -c 'import lzma,sys; open(sys.argv[2],"wb").write(lzma.open(sys.argv[1]).read())' shaders/deko3d_pipeline_list.xz ipa/Payload/MK9.app/pipeline_list_seed.bin
+          ls -la ipa/Payload/MK9.app/pipeline_list_seed.bin
           # App icon: compile app/ios/Assets.xcassets (AppIcon, one 1024 px universal image; actool renders the
           # sizes) into Assets.car + AppIcon*.png in the bundle and merge actool's partial Info.plist (CFBundleIcons).
           xcrun actool app/ios/Assets.xcassets --compile ipa/Payload/MK9.app --platform iphoneos \

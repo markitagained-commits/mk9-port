@@ -169,6 +169,10 @@ workflows:
             || { echo "MetalFX scaler code (metalfx_ios.mm) is not in MK9"; exit 1; }
           rm -rf ipa; mkdir -p ipa/Payload
           cp -R "$app" ipa/Payload/
+          # build 9: the shipped pipeline list (shader hashes + render state, no game code) as the seed of the
+          # "Preparing shaders" screen (renut_pipeline_seed; pipeline.cpp LoadList).
+          python3 -c 'import lzma,sys; open(sys.argv[2],"wb").write(lzma.open(sys.argv[1]).read())' shaders/deko3d_pipeline_list.xz ipa/Payload/MK9.app/pipeline_list_seed.bin
+          ls -la ipa/Payload/MK9.app/pipeline_list_seed.bin
           xcrun actool app/ios/Assets.xcassets --compile ipa/Payload/MK9.app --platform iphoneos \
             --minimum-deployment-target 15.0 --app-icon AppIcon --target-device iphone --target-device ipad \
             --output-partial-info-plist "$HOME/actool-info.plist" \

@@ -71,6 +71,15 @@ REXCVAR_DEFINE_INT32(mk9_async_compile_boost, 0x3A, "MK9/Renderer",
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/shader_library.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/perf/mk9_hitch.h"  // ios-port (build 9): pipeline builds in the hitch log
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>  // ios-port (build 9): the app bundle (the shipped pipeline list)
+#include <TargetConditionals.h>
+#include <pthread.h>  // pthread_set_qos_class_self_np
+#if TARGET_OS_IPHONE
+#include <os/proc.h>  // os_proc_available_memory
+#endif
+#endif
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // mk9-nx (2026-10-25): Deko3DSetCompileProbe
 #endif
@@ -78,6 +87,27 @@ REXCVAR_DEFINE_INT32(mk9_async_compile_boost, 0x3A, "MK9/Renderer",
 REXCVAR_DEFINE_STRING(renut_pipeline_list, "pipeline_list.bin", "Nuts&Bolts/Graphics",
                       "The pipelines the renderer has built, which it builds ahead of use at the "
                       "next start (delete it to start over)");
+// ios-port (build 9): the pipeline list shipped with the app (shaders/deko3d_pipeline_list.xz, decompressed into the
+// app bundle by CI): shader hashes and render state only. Its records join the device's own list (read-only; a seed
+// pipeline a draw uses is written to the device list too). Relative: the app bundle's resources on Apple, next to
+// the executable elsewhere. Empty: none.
+REXCVAR_DEFINE_STRING(renut_pipeline_seed, "pipeline_list_seed.bin", "Nuts&Bolts/Graphics",
+                      "Pipeline list shipped with the app, built ahead together with the device's own list "
+                      "(empty: none)");
+// ios-port (build 9): Vulkan / MoltenVK: a pipeline not built yet is built by a worker and its draws are left out
+// until it is done (a few frames), instead of the render thread compiling it while the frame waits (MoltenVK: SPIR-V
+// -> MSL -> Metal, 20-300 ms on an A12). After 3 s (10 s while queued behind other compiles) the frame waits as
+// before. The "Preparing shaders" screen builds the lists before the game starts, so this is the rare case.
+REXCVAR_DEFINE_BOOL(mk9_async_pipelines_vk, false, "MK9/Renderer",
+                    "Vulkan: a pipeline not built yet is compiled by a worker thread and its draws are skipped until "
+                    "it is ready (no frame stall), instead of compiling on the render thread");
+// ios-port (build 9): the "Preparing shaders" step (PreparePipelines): pipelines are kept built while the OS says at
+// least this much memory is still available to the app (os_proc_available_memory on iOS); past that, each one is
+// still compiled (the driver's and Metal's caches keep the result) and released, and a draw that needs it later has
+// it rebuilt by a worker from those caches.
+REXCVAR_DEFINE_INT32(mk9_prepare_keep_free_mb, 1100, "MK9/Renderer",
+                     "Preparing shaders: keep compiled pipelines in memory only while the app still has this many MB "
+                     "available (the game needs the rest); later ones are compiled to the cache and released");
 
 namespace renut::gpu {
 
@@ -145,6 +175,8 @@ constexpr auto kAsyncPatience = std::chrono::seconds(3);
 constexpr auto kAsyncPatienceQueued = std::chrono::seconds(10);  // a job queued or building: a compile backlog
 std::unordered_map<uint64_t, AsyncPending> g_async_pending;
 uint64_t g_async_skipped_draws = 0, g_async_started = 0;
+// ios-port (build 9): set on the prebuild / prepare worker threads (a build anywhere else stalls the render thread).
+thread_local bool t_pipeline_worker = false;
 
 // Every draw looks its pipeline up: a byte-at-a-time hash of the whole key
 // cost as much as the rest of the lookup.
@@ -474,7 +506,12 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.inputElements = layout.input_elements.data();
   desc.inputElementsCount = uint32_t(layout.input_elements.size());
 
+  const auto build_t0 = std::chrono::steady_clock::now();
   auto pipeline = s.device->createGraphicsPipeline(desc);
+  mk9::hitch::CountPipelineBuilt(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - build_t0)
+                                              .count()),
+                                 !t_pipeline_worker);
   if (GraphicsPipelineCreated(pipeline.get())) {
     // Names the guest shaders in captures.
     const auto *vs = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
@@ -594,6 +631,11 @@ struct Job {
   std::unique_ptr<plume::RenderPipeline> pipeline;  // Done: nullptr if taken or failed
   // Its shaders the game has not made yet (PipelineShaderLoaded); queued at 0.
   u32 shaders_missing = 0;
+  // ios-port (build 9): from the shipped seed list only (not in the device's list file).
+  bool seed = false;
+  // ios-port (build 9): compiled by PreparePipelines and released for memory (Pending again, in no queue: a draw
+  // that needs it has a worker rebuild it from the driver's cache).
+  bool released = false;
 };
 
 bool DecodeRecord(const char *data, size_t size, Job &job) {
@@ -731,12 +773,13 @@ namespace {
 
 // The records of the list file; empty (and the file started over) when it
 // is missing or from another version.
-std::vector<std::unique_ptr<Job>> LoadList() {
-  std::vector<std::unique_ptr<Job>> jobs;
-  const std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
+// ios-port (build 9): one list file into 'jobs' (keys already in 'seen' skipped). A seed list is read-only: never
+// removed or rewritten.
+void LoadListFile(const std::filesystem::path &path, bool seed, std::unordered_set<uint64_t> &seen,
+                  std::vector<std::unique_ptr<Job>> &jobs) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
-    return jobs;
+    return;
   const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   in.close();
   ListHeader header{};
@@ -748,13 +791,17 @@ std::vector<std::unique_ptr<Job>> LoadList() {
   // banjo-nx (2026-10-18): a version 3 list (before alpha_func): its keys get the fields after output_trim as 0 (the
   // generic pipelines, which the specialised ones draw with until they are built), and the file is written again as
   // version 4.
-  const bool v3 = header_ok && header.version == 3 && header.key_size == kListV3KeySize;
+  const bool v3 = !seed && header_ok && header.version == 3 && header.key_size == kListV3KeySize;
   if (!valid && !v3) {
+    if (seed) {
+      RGPU_WARN("Pipeline seed list {}: another format (version {}, key {} bytes), not used", path.string(),
+                header.version, header.key_size);
+      return;
+    }
     std::error_code ec;
     std::filesystem::remove(path, ec);
-    return jobs;
+    return;
   }
-  std::unordered_set<uint64_t> seen;
   std::vector<char> converted;
   if (v3) {
     ListHeader h4 = header;
@@ -787,8 +834,10 @@ std::vector<std::unique_ptr<Job>> LoadList() {
       std::memcpy(converted.data() + o + sizeof(u32), data, data_size);
     }
     auto job = std::make_unique<Job>();
-    if (DecodeRecord(data, data_size, *job) && seen.insert(job->hash).second)
+    if (DecodeRecord(data, data_size, *job) && seen.insert(job->hash).second) {
+      job->seed = seed;
       jobs.push_back(std::move(job));
+    }
     at += size;
   }
   if (v3) {
@@ -798,11 +847,52 @@ std::vector<std::unique_ptr<Job>> LoadList() {
     RGPU_INFO("Pipeline list {}: version 3, {} pipelines kept as version 4 (generic alpha test)", path.string(),
               jobs.size());
   }
+}
+
+#if defined(__APPLE__)
+// ios-port (build 9): a file in the app bundle's resources.
+std::filesystem::path BundleResource(const std::string &name) {
+  CFBundleRef bundle = CFBundleGetMainBundle();
+  if (!bundle)
+    return {};
+  CFURLRef url = CFBundleCopyResourcesDirectoryURL(bundle);
+  if (!url)
+    return {};
+  char buf[4096] = {};
+  const bool ok = CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8 *>(buf), sizeof(buf));
+  CFRelease(url);
+  return ok ? std::filesystem::path(buf) / name : std::filesystem::path();
+}
+#endif
+
+// The device's list, then (ios-port, build 9) the shipped seed list's records it does not have.
+std::vector<std::unique_ptr<Job>> LoadList() {
+  std::vector<std::unique_ptr<Job>> jobs;
+  std::unordered_set<uint64_t> seen;
+  LoadListFile(banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list)), false, seen, jobs);
   // Records of shaders this build lacks stay out of 'listed': a later build
-  // that has them lists the pipelines again.
-  g_list.listed = std::move(seen);
+  // that has them lists the pipelines again. Seed records stay out too: one a draw uses is written to the device list.
+  g_list.listed = seen;
+  const size_t own = jobs.size();
+  const std::string seed_name = REXCVAR_GET(renut_pipeline_seed);
+  if (!seed_name.empty()) {
+    std::filesystem::path seed_path(seed_name);
+    if (seed_path.is_relative()) {
+#if defined(__APPLE__)
+      seed_path = BundleResource(seed_name);
+#else
+      seed_path = banjo::renut_gpu::NextToExecutable(seed_name);
+#endif
+    }
+    if (!seed_path.empty())
+      LoadListFile(seed_path, true, seen, jobs);
+  }
+  RGPU_INFO("Pipeline lists: {} pipelines from this device's list, {} more from the shipped seed list", own,
+            jobs.size() - own);
   return jobs;
 }
+
+
 
 // ---------------------------------------------------------------------------
 // Building the listed pipelines ahead
@@ -854,47 +944,88 @@ plume::RenderShader *PrebuildShader(const ShaderCacheEntry *entry) {
   return slot.get();
 }
 
+// ios-port (build 9): the "Preparing shaders" step's state (PreparePipelines). Requires g_prebuild.mutex.
+struct PrepareState {
+  bool active = false;
+  uint32_t released = 0;
+};
+PrepareState g_prepare;
+
+// ios-port (build 9): while preparing, whether the app is short of memory for keeping one more pipeline built.
+bool PrepareMemoryLow() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  if (__builtin_available(iOS 13.0, *)) {
+    const size_t avail = os_proc_available_memory();
+    return avail != 0 && avail < size_t(std::max(0, REXCVAR_GET(mk9_prepare_keep_free_mb))) << 20;
+  }
+#endif
+  return false;
+}
+
+// One queued job built (urgent ones first). Requires 'lock' on g_prebuild.mutex; false when both queues are empty.
+// ios-port (build 9): out of PrebuildWorker, shared with the prepare workers.
+bool BuildOneLocked(std::unique_lock<std::mutex> &lock) {
+  if (g_prebuild.queue.empty() && g_prebuild.urgent.empty())
+    return false;
+  const bool urgent = !g_prebuild.urgent.empty();
+  auto &from = urgent ? g_prebuild.urgent : g_prebuild.queue;
+  Job &job = *from.front();
+  from.pop_front();
+  if (job.stage != Job::Stage::Pending) {
+    UpdateCompileBoostLocked();
+    return true;  // the render thread claimed it (TakePrebuilt)
+  }
+  job.stage = Job::Stage::Building;
+  job.released = false;
+  ++g_prebuild.building;
+  g_prebuild.urgent_building += urgent ? 1 : 0;
+  UpdateCompileBoostLocked();
+  PipelineInputs inputs;
+  inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
+  inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
+  inputs.layout = &job.layout;
+  const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
+  const bool preparing = g_prepare.active;
+  lock.unlock();
+  std::unique_ptr<plume::RenderPipeline> pipeline = shaders ? Build(job.key, inputs) : nullptr;
+  if (pipeline)
+    plume::perf::Add(plume::perf::kPrebuildBuilt);  // android-port (vc10)
+  // ios-port (build 9): preparing and short of memory: the compile is in the driver's / Metal's caches now; the
+  // pipeline object goes (a draw that needs it later has a worker rebuild it from those caches, without a stall).
+  const bool release = preparing && pipeline && PrepareMemoryLow();
+  if (release)
+    pipeline.reset();
+  lock.lock();
+  if (release) {
+    job.stage = Job::Stage::Pending;
+    job.released = true;
+    ++g_prepare.released;
+  } else {
+    job.pipeline = std::move(pipeline);
+    job.stage = Job::Stage::Done;
+  }
+  g_prebuild.urgent_building -= urgent ? 1 : 0;
+  UpdateCompileBoostLocked();
+  g_prebuild_epoch.fetch_add(1, std::memory_order_release);  // banjo-nx: g_spec_pending asks again
+  if (--g_prebuild.building == 0 && g_prebuild.queue.empty() && g_prebuild.urgent.empty())
+    g_prebuild.shaders.clear();
+  g_prebuild.done.notify_all();
+  return true;
+}
+
 void PrebuildWorker() {
 #if defined(_WIN32)
   SetThreadDescription(GetCurrentThread(), L"renut pipeline prebuild");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
   banjo::renut_gpu::OnPrebuildWorkerStart();  // banjo-nx: its core and priority on the Switch
+  t_pipeline_worker = true;                    // ios-port (build 9)
   std::unique_lock lock(g_prebuild.mutex);
   for (;;) {
     g_prebuild.work.wait(lock, [] { return g_prebuild.stop || !g_prebuild.queue.empty() || !g_prebuild.urgent.empty(); });
     if (g_prebuild.stop)
       break;
-    const bool urgent = !g_prebuild.urgent.empty();
-    auto &from = urgent ? g_prebuild.urgent : g_prebuild.queue;
-    Job &job = *from.front();
-    from.pop_front();
-    if (job.stage != Job::Stage::Pending) {
-      UpdateCompileBoostLocked();
-      continue;  // the render thread claimed it (TakePrebuilt)
-    }
-    job.stage = Job::Stage::Building;
-    ++g_prebuild.building;
-    g_prebuild.urgent_building += urgent ? 1 : 0;
-    UpdateCompileBoostLocked();
-    PipelineInputs inputs;
-    inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
-    inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
-    inputs.layout = &job.layout;
-    const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
-    lock.unlock();
-    std::unique_ptr<plume::RenderPipeline> pipeline = shaders ? Build(job.key, inputs) : nullptr;
-    if (pipeline)
-      plume::perf::Add(plume::perf::kPrebuildBuilt);  // android-port (vc10)
-    lock.lock();
-    job.pipeline = std::move(pipeline);
-    job.stage = Job::Stage::Done;
-    g_prebuild.urgent_building -= urgent ? 1 : 0;
-    UpdateCompileBoostLocked();
-    g_prebuild_epoch.fetch_add(1, std::memory_order_release);  // banjo-nx: g_spec_pending asks again
-    if (--g_prebuild.building == 0 && g_prebuild.queue.empty() && g_prebuild.urgent.empty())
-      g_prebuild.shaders.clear();
-    g_prebuild.done.notify_all();
+    BuildOneLocked(lock);
   }
   if (--g_prebuild.workers == 0)
     g_prebuild.shaders.clear();
@@ -1283,6 +1414,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     }
     if (pend->second.epoch == epoch && patient) {
       ++g_async_skipped_draws;
+      mk9::hitch::CountAsyncSkip();
       return nullptr;
     }
     std::unique_ptr<plume::RenderPipeline> ready;
@@ -1310,6 +1442,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     if (state == SpecState::Pending) {
       pend->second.epoch = epoch;
       ++g_async_skipped_draws;
+      mk9::hitch::CountAsyncSkip();
       return nullptr;
     }
     g_async_pending.erase(pend);
@@ -1363,6 +1496,38 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     }
   }
 #endif
+  // ios-port (build 9, mk9_async_pipelines_vk): Vulkan / MoltenVK: a pipeline not built yet is never compiled on the
+  // render thread: a worker builds it (the listed job moved to the front of the queue, or a job of its own) and its
+  // draws are left out until it is done; a listed job a worker is building is not waited for either.
+  if (!IsDeko3D() && REXCVAR_GET(mk9_async_pipelines_vk)) {
+    const ListedState listed = PeekListed(key, hash);
+    if (listed == ListedState::Building) {
+      mk9::hitch::CountAsyncSkip();
+      return StartAsync(key, hash, false);
+    }
+    if (listed == ListedState::NotStarted) {
+      if (PrioritiseListed(key, hash)) {
+        mk9::hitch::CountAsyncSkip();
+        return StartAsync(key, hash, true);
+      }
+    } else if (listed == ListedState::NotListed) {
+      std::unique_ptr<plume::RenderPipeline> ready;
+      const SpecState state = SpecialisedPipeline(key, hash, *inputs.layout, ready);
+      if (state == SpecState::Pending) {
+        PrioritiseListed(key, hash);  // its new job, ahead of the list's
+        mk9::hitch::CountAsyncSkip();
+        return StartAsync(key, hash, true);
+      }
+      if (state == SpecState::Ready && ready) {
+        g_list.Append(key, hash, *inputs.layout);
+        bucket.push_back({key, std::move(ready)});
+        g_last_key = key;
+        g_last_pipeline = bucket.back().pipeline.get();
+        return g_last_pipeline;
+      }
+      // Failed: built here below, as before (logged there if it fails again).
+    }
+  }
   if (!TakePrebuilt(key, hash, pipeline, claimed)) {
 #if defined(PLUME_DEKO3D)
     // mk9-nx (2026-10-25, diagnostic): a compile the render thread still waits for, and why.
@@ -1457,6 +1622,102 @@ void PipelineShaderLoaded(const ShaderCacheEntry *entry) {
   g_prebuild.waiting.erase(it);
   if (queued)
     g_prebuild.work.notify_all();
+}
+
+// ios-port (build 9): every listed pipeline (the device's list + the shipped seed) built now, on every core, before
+// the game starts (the "Preparing shaders" screen, mk9_prepare_shaders.cpp). Blocking; any thread but the render
+// thread, after StartPipelinePrebuild. The game's shaders all come from the shader cache, so every listed job's
+// shaders count as made here (no waiting for the game to make them).
+void PreparePipelines(PrepareProgress &progress) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<Job *> set;
+  uint32_t own = 0, seed = 0;
+  {
+    std::lock_guard lock(g_prebuild.mutex);
+    g_prepare.active = true;
+    g_prepare.released = 0;
+    for (auto &[entry, jobs] : g_prebuild.waiting) {
+      g_prebuild.loaded.insert(entry);
+      for (Job *job : jobs) {
+        if (--job->shaders_missing == 0 && job->stage == Job::Stage::Pending) {
+          g_prebuild.queue.push_back(job);
+          plume::perf::Add(plume::perf::kPrebuildQueued);
+        }
+      }
+    }
+    g_prebuild.waiting.clear();
+    // The device's own pipelines first (they are the ones this phone has drawn with), the seed's after.
+    std::stable_partition(g_prebuild.queue.begin(), g_prebuild.queue.end(), [](const Job *j) { return !j->seed; });
+    std::unordered_set<Job *> unique;
+    for (Job *j : g_prebuild.queue) {
+      if (j->stage == Job::Stage::Pending && unique.insert(j).second) {
+        set.push_back(j);
+        (j->seed ? seed : own) += 1;
+      }
+    }
+    if (!set.empty())
+      StartWorkersLocked();
+    g_prebuild.work.notify_all();
+  }
+  progress.total.store(uint32_t(set.size()), std::memory_order_release);
+  progress.own.store(own, std::memory_order_relaxed);
+  progress.seed.store(seed, std::memory_order_relaxed);
+  // Every core: the prebuild workers already running plus prepare workers for the rest, which end with the queue.
+  const uint32_t cores = std::max(1u, std::thread::hardware_concurrency());
+  uint32_t running = 0;
+  {
+    std::lock_guard lock(g_prebuild.mutex);
+    running = g_prebuild.workers;
+  }
+  const uint32_t extra = set.empty() ? 0u : (cores > running ? cores - running : 0u);
+  progress.threads.store(running + extra, std::memory_order_relaxed);
+  std::vector<std::thread> helpers;
+  for (uint32_t i = 0; i < extra; ++i) {
+    helpers.emplace_back([] {
+#if defined(__APPLE__)
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+      t_pipeline_worker = true;
+      std::unique_lock lock(g_prebuild.mutex);
+      while (!g_prebuild.stop && BuildOneLocked(lock)) {
+      }
+    });
+  }
+  // Progress: jobs out of Pending/Building (or released for memory), counted from the jobs themselves.
+  for (;;) {
+    uint32_t done = 0, kept = 0, failed = 0, released = 0;
+    {
+      std::unique_lock lock(g_prebuild.mutex);
+      g_prebuild.done.wait_for(lock, std::chrono::milliseconds(50));
+      for (const Job *j : set) {
+        if (j->released) {
+          ++done;
+          ++released;
+        } else if (j->stage == Job::Stage::Done) {
+          ++done;
+          // Done without a pipeline: the build failed (no draw can have taken one yet: the game has not started).
+          j->pipeline ? ++kept : ++failed;
+        }
+      }
+      if (g_prebuild.stop)
+        done = uint32_t(set.size());
+    }
+    progress.done.store(done, std::memory_order_release);
+    progress.kept.store(kept, std::memory_order_relaxed);
+    progress.failed.store(failed, std::memory_order_relaxed);
+    progress.released.store(released, std::memory_order_relaxed);
+    if (done >= set.size())
+      break;
+  }
+  for (auto &t : helpers)
+    t.join();
+  {
+    std::lock_guard lock(g_prebuild.mutex);
+    g_prepare.active = false;
+  }
+  progress.seconds.store(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                         std::memory_order_relaxed);
+  progress.finished.store(true, std::memory_order_release);
 }
 
 PipelineCounts PipelineCountsLocked() {
