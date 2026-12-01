@@ -16,7 +16,7 @@ workflows:
       xcode: 26.3          # the Xcode / iPhoneOS SDK that built r5/r6 on GitHub (Xcode 26.3, iPhoneOS 26.2 SDK)
       vars:
         PRIV_REPO: markitagained-commits/New
-        MK9_BUILD_NUMBER: "8"
+        MK9_BUILD_NUMBER: "9"
         PUBLISH: "true"
         XENIOS_BRANCH: xenios
         CCACHE_MAXSIZE: 2G          # Codemagic personal accounts: 3 GB cache per workflow in total
