@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <UIKit/UIKit.h>
+#include <cstdlib>  // setenv
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "ios/mk9_xiso.h"
@@ -464,6 +465,10 @@ static NSArray<NSString *> *kMovements = @[ @"both", @"joystick", @"dpad" ];
 
 @end
 
+namespace renut::gpu {
+int IosDisplayMaxFps();  // native_window_ios.mm (build 9)
+}
+
 // Called by the SDK (windowed_app_main_sdl.cpp, iOS) on the main thread before SDL video starts. Adds the launcher's
 // choices to the command line.
 extern "C" void rex_ios_prelaunch(std::vector<std::string> *extra_args) {
@@ -519,5 +524,14 @@ extern "C" void rex_ios_prelaunch(std::vector<std::string> *extra_args) {
       extra_args->push_back("--audio_dump_output_s=30");
       extra_args->push_back("--audio_dump_output_from_s=20");
     }
+    // ios-port (build 9): MoltenVK reads these when the Vulkan instance is made (after this). Not overwritten when
+    // already set. LZ4 for the MSL source MoltenVK keeps per shader in its pipeline cache: with every pipeline built
+    // before the game (mk9_prepare_shaders) that source is held for thousands of shader variants, and LZ4 is the
+    // cheapest to (de)compress. Maximize concurrent compilation: Metal compiles on more of its own threads where the
+    // OS offers it (MTLDevice.shouldMaximizeConcurrentCompilation; ignored where it does not exist).
+    setenv("MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", "3", 0);
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+    // Read here, on the main thread, so the render thread's frame pacing never has to wait for it (mk9_pace_mode).
+    NSLog(@"MK9: display max %d Hz", renut::gpu::IosDisplayMaxFps());
   }
 }

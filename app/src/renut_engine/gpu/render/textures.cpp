@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/textures.cpp
  */
+#include "renut_engine/perf/mk9_hitch.h"  // ios-port (build 9)
 #include <plume_perf.h>  // android-port (vc8): the tester profiler
 #include "renut_engine/gpu/render/textures.h"
 #include "mk9_button_icons.h"  // mk9-nx: the Switch button icons (app/src)
@@ -428,7 +429,9 @@ class RowPool {
 
   // Runs fn over [0, total) in slices of 'slice' rows; false (nothing run) when the pool is busy or has no workers.
   bool Run(uint32_t total, uint32_t slice, Fn fn, void *ctx) {
-    if (worker_count_ == 0 || total <= slice)
+    // ios-port (build 9): a slice that itself asks for the pool (a level inside a batch of fills) runs serially; never
+    // a try_lock of busy_ by the thread that holds it.
+    if (worker_count_ == 0 || total <= slice || t_in_pool_)
       return false;
     std::unique_lock busy(busy_, std::try_to_lock);
     if (!busy.owns_lock())
@@ -458,12 +461,23 @@ class RowPool {
   RowPool() {
     const uint32_t cores = std::max(1u, std::thread::hardware_concurrency());
     // Leave the game and render threads their cores: 3 workers on 8 cores, fewer on small CPUs.
+    // ios-port (build 9): Apple's 6-core phones (2 performance + 4 efficiency cores) get 4: the game and render
+    // threads run on the performance cores and the efficiency cores are otherwise idle, while the render thread
+    // waits for the decode (A12 has no BC: every BC texture is decoded on the CPU).
+#if defined(__APPLE__)
+    worker_count_ = cores >= 6 ? std::min(4u, cores - 2) : (cores >= 4 ? 2u : 0u);
+#else
     worker_count_ = cores >= 8 ? 3u : (cores >= 4 ? 2u : 0u);
+#endif
     for (uint32_t i = 0; i < worker_count_; ++i)
       std::thread([this] { Loop(); }).detach();
   }
 
   void Work() {
+    t_in_pool_ = true;
+    struct Reset {
+      ~Reset() { t_in_pool_ = false; }
+    } reset;
     for (;;) {
       const uint32_t index = next_.fetch_add(1, std::memory_order_relaxed);
       const uint32_t first = index * slice_;
@@ -498,6 +512,7 @@ class RowPool {
   std::atomic<uint32_t> next_{0}, remaining_{0};
   uint64_t generation_ = 0;
   uint32_t worker_count_ = 0;
+  static inline thread_local bool t_in_pool_ = false;
 };
 
 }  // namespace
@@ -577,19 +592,27 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   j.is_3d = fetch.Dimension() == TextureDimension::Tex3D;
   j.run = j.is_3d ? 1 : TiledRunBlocks(j.bpb_log2);
   // android-port (vc8): the tester profiler's texture time and bytes (BC decoded on the CPU counted apart).
-  const uint64_t perf_t0 = plume::perf::On() ? plume::perf::NowNs() : 0;
+  // ios-port (build 9): timed always, for the hitch log (two clock reads per level read).
+  const uint64_t perf_t0 = plume::perf::NowNs();
   const uint32_t rows = blocks_h * depth;
   if (blocks_h == 0 || depth == 0 || blocks_w == 0)
     return;
   // android-port (tester vc9): a BC level of 256 KB or more of decoded texels (e.g. 256x256 RGBA8) is split in
   // slices of 16 block rows over the decode pool; smaller ones (and everything that is not decoded) stay serial.
-  const bool parallel = info.decoded_blocks && size_t(dst_slice_pitch) * depth >= (256u << 10) &&
+  // ios-port (build 9): 64 KB on Apple (more, smaller levels split: the pool's cores are idle efficiency cores).
+#if defined(__APPLE__)
+  constexpr size_t kParallelBytes = 64u << 10;
+#else
+  constexpr size_t kParallelBytes = 256u << 10;
+#endif
+  const bool parallel = info.decoded_blocks && size_t(dst_slice_pitch) * depth >= kParallelBytes &&
                         RowPool::Get().Run(rows, 16, &ReadLevelRows, &j);
   if (!parallel)
     ReadLevelRows(&j, 0, rows);
-  if (perf_t0) {
+  {
     const uint64_t ns = plume::perf::NowNs() - perf_t0;
     const uint64_t bytes = uint64_t(dst_slice_pitch) * depth;
+    mk9::hitch::CountTextureRead(bytes, ns, info.decoded_blocks);
     plume::perf::Add(plume::perf::kTextureReadNs, ns);
     plume::perf::Add(plume::perf::kTextureReadBytes, bytes);
     if (info.decoded_blocks) {
@@ -670,6 +693,7 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
       UploadAllocation staging = s.uploads[s.frame].Allocate(uint64_t(slice_pitch) * d, 512);
       if (!staging)
         return false;
+      mk9::hitch::CountUploadBytes(uint64_t(slice_pitch) * d);  // ios-port (build 9)
       auto *dst = static_cast<uint8_t *>(staging.cpu);
       // mk9-nx (2026-10-26, from usf4-nx's usf4_dump_textures_dir): read now, so the level can be written out.
       static const std::string dump_dir = REXCVAR_GET(mk9_dump_textures_dir);
@@ -1316,7 +1340,24 @@ void NoteTextureUnlocked(u32 resource_va) {
   g_unlocked.push_back(resource_va);
 }
 
+// ios-port (build 9): the deferred level reads of a kick, one per pool slice: many small textures (each too small
+// to split by rows) are read side by side instead of one after another on the render thread. A level big enough to
+// split runs its own rows on the pool when the pool is free, or serially inside its slice when it is busy (no
+// nesting deadlock: RowPool::Run only try-locks).
+static void FlushFillsRange(void *ctx, uint32_t first, uint32_t last) {
+  const auto &fills = *static_cast<const std::vector<PendingFill> *>(ctx);
+  for (uint32_t i = first; i < last; ++i) {
+    const PendingFill &f = fills[i];
+    ReadLevel(f.info, f.fetch, f.src, f.blocks_w, f.blocks_h, f.depth, f.dst, f.row_pitch, f.slice_pitch);
+  }
+}
+
 void FlushTextureFillsLocked() {
+  const uint32_t n = uint32_t(g_pending_fills.size());
+  if (n >= 4 && RowPool::Get().Run(n, 1, &FlushFillsRange, &g_pending_fills)) {
+    g_pending_fills.clear();
+    return;
+  }
   for (const PendingFill &f : g_pending_fills) {
     ReadLevel(f.info, f.fetch, f.src, f.blocks_w, f.blocks_h, f.depth, f.dst, f.row_pitch,
               f.slice_pitch);

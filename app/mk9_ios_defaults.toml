@@ -48,3 +48,18 @@ touch_controls_movement = "both"
 
 # ios-port (build 8): output resolution (native = this phone's screen; 720p..2160p, above the screen = supersampling).
 ios_output_resolution = "native"
+
+# ios-port (build 9): stable 60 fps in fights.
+# Every listed pipeline (this phone's list + the shipped one) is built before the game starts, on every core, behind a
+# "Preparing shaders" progress screen; on the 3 GB XR they stay built while iOS reports >= 1100 MB still available
+# (the rest are compiled into the caches and released).
+mk9_prepare_shaders = true
+mk9_prepare_keep_free_mb = 1100
+# A pipeline met later that is not built yet compiles on a worker; its draws are skipped for those frames instead of
+# the frame waiting for MoltenVK + Metal (20-300 ms on an A12). Remembered in the device's list for the next launch.
+mk9_async_pipelines_vk = true
+# Frames over 18 ms get a line in logs/perf.txt with what happened that frame.
+mk9_hitch_log_ms = 18
+# The 60 fps cap kept by FIFO at the display's refresh (60 Hz on iPhones) instead of a sleep timer that drifts
+# against it; the timer stays for a display faster than the cap.
+mk9_pace_mode = "auto"

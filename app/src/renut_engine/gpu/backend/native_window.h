@@ -17,5 +17,9 @@ bool GetNativeRenderWindow(plume::RenderWindow &out);
 
 // The game window's client area, in pixels.
 bool GetRenderWindowPixelSize(uint32_t &width, uint32_t &height);
+#if defined(__APPLE__)
+// ios-port (build 9): UIScreen.maximumFramesPerSecond (native_window_ios.mm; iOS only).
+int IosDisplayMaxFps();
+#endif
 
 } // namespace renut::gpu

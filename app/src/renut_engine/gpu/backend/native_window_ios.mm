@@ -88,4 +88,22 @@ bool GetRenderWindowPixelSize(uint32_t &width, uint32_t &height) {
   return true;
 }
 
+// ios-port (build 9): the screen's highest refresh rate (UIScreen.maximumFramesPerSecond: 60 on the XR and the 16e;
+// 120 on ProMotion phones, where an app without CADisableMinimumFrameDurationOnPhone still gets 60). Read once.
+int IosDisplayMaxFps() {
+  static const int fps = [] {
+    __block NSInteger v = 60;
+    void (^read)(void) = ^{
+      v = UIScreen.mainScreen.maximumFramesPerSecond;
+    };
+    if (NSThread.isMainThread) {
+      read();
+    } else {
+      dispatch_sync(dispatch_get_main_queue(), read);
+    }
+    return int(v > 0 ? v : 60);
+  }();
+  return fps;
+}
+
 } // namespace renut::gpu

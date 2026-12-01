@@ -47,6 +47,7 @@
 #if TARGET_OS_IPHONE
 #define MK9_IOS_METALFX 1
 #include "renut_engine/gpu/backend/metalfx_ios.h"
+#include "renut_engine/gpu/backend/native_window.h"  // ios-port (build 9): IosDisplayMaxFps
 #endif
 #endif
 #if defined(PLUME_DEKO3D)
@@ -83,6 +84,15 @@ REXCVAR_DEFINE_BOOL(renut_vsync, true, "Nuts&Bolts/Graphics",
 
 // android-port (2026-11-28): a frame-rate cap for phones that cannot hold 60 (the low preset sets 30). The game's
 // own pacing stays as it is; Present waits until 1/cap after the previous frame's present. 0 = none.
+// ios-port (build 9): how mk9_fps_cap is kept. "timer": a sleep to 1/cap after the previous present (a CPU clock not
+// locked to the display: on a panel whose refresh equals the cap, its drift against the refresh makes a frame now and
+// then wait one refresh more, 16.7 -> 33.3 ms, and the cadence oscillates). "vsync": no sleep; FIFO presentation
+// holds each frame for the display's own refresh (only when the refresh is the cap or less). "auto": vsync where the
+// display's maximum refresh is the cap (+1), the timer elsewhere (120 Hz panels).
+REXCVAR_DEFINE_STRING(mk9_pace_mode, "timer", "MK9/Renderer",
+                      "How the fps cap is kept: timer (sleep to 1/cap), vsync (FIFO presentation at the display's "
+                      "refresh, no sleep; only when the refresh equals the cap) or auto")
+    .allowed({"timer", "vsync", "auto"});
 REXCVAR_DEFINE_INT32(mk9_fps_cap, 0, "MK9/Renderer",
                      "Frames per second at most: 0 = none (the display's refresh with renut_vsync), 30 or 60. The "
                      "Android quality preset sets it (low: 30)")
@@ -821,10 +831,31 @@ int Video::PresentDone(uint64_t index) {
 namespace {
 // mk9_fps_cap: waits out the rest of this frame's 1/cap, outside the video lock (the UI pump's overlay presents and
 // the capture paths are not held up).
+// ios-port (build 9, mk9_pace_mode): the display paces (FIFO at its own refresh) instead of the timer.
+bool PacedByDisplay(int32_t cap) {
+  static const bool by_display = [cap] {
+    const std::string &mode = REXCVAR_GET(mk9_pace_mode);
+    if (mode == "timer" || !REXCVAR_GET(renut_vsync))
+      return false;
+    int refresh = 0;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    refresh = IosDisplayMaxFps();
+#endif
+    const bool fits = refresh > 0 && refresh <= cap + 1;
+    const bool on = mode == "vsync" ? (refresh == 0 || refresh <= cap + 1) : fits;
+    RGPU_INFO("Frame pacing: {} (mk9_pace_mode {}, cap {}, display {} Hz)",
+              on ? "display refresh (FIFO, no sleep)" : "timer", mode, cap, refresh);
+    mk9::perf::Event("frame pacing: %s (mk9_pace_mode %s, cap %d, display %d Hz)",
+                     on ? "display refresh (FIFO)" : "timer", mode.c_str(), int(cap), refresh);
+    return on;
+  }();
+  return by_display;
+}
+
 void PaceToCap() {
   const int32_t cap = REXCVAR_GET(mk9_fps_cap);
   static std::chrono::steady_clock::time_point next{};
-  if (cap <= 0) {
+  if (cap <= 0 || PacedByDisplay(cap)) {
     next = {};
     return;
   }
