@@ -28,7 +28,10 @@ namespace rex::audio::sdl {
 /// ios-port (build 7): run totals of the SDL output, for the profiler (perf.txt) and the performance overlay.
 struct OutputStats {
   uint64_t frames_data = 0;     ///< game frames (256 samples) handed to the device
-  uint64_t frames_silence = 0;  ///< frames of silence the device got because no game frame was queued (underruns)
+  uint64_t frames_silence = 0;  ///< frames of silence the device got because no game frame was queued (underruns),
+                                ///< counted from the first game frame on (build 9)
+  uint64_t frames_startup_silence = 0;  ///< silence before the game's first audio frame (boot, launcher): not underruns
+  uint64_t pump_catchups = 0;   ///< audio_sdl_pump: extra requests made for ticks the pump woke up late for
   uint64_t callbacks = 0;       ///< device callbacks
   uint32_t max_frames_per_callback = 0;  ///< most game frames one callback asked for
   uint64_t pump_drops = 0;      ///< audio_sdl_pump: frames dropped while the device was not consuming
@@ -36,6 +39,9 @@ struct OutputStats {
   uint32_t device_freq = 0;
 };
 OutputStats GetOutputStats();
+/// build 9 (iOS): pause / resume the output device (the app went inactive / came back). The pump keeps the game's
+/// audio clock running meanwhile (frames beyond its queue are dropped, no backlog on resume). Any thread.
+void SetOutputPaused(bool paused);
 
 class SDLAudioDriver : public AudioDriver {
  public:

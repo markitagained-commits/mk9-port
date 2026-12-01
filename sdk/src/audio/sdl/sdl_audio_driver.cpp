@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <string>
 #include <vector>
 
 #include <rex/assert.h>
@@ -30,6 +31,10 @@
 #include <rex/platform.h>
 #include <SDL3/SDL.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <pthread/qos.h>
 #endif
 
@@ -47,6 +52,11 @@ REXCVAR_DEFINE_INT32(audio_sdl_pump_queue, 6, "Audio",
                      "With audio_sdl_pump: game frames kept queued for the device (6 = 32 ms); the device takes up "
                      "to 4 at once on iOS")
     .range(4, 16);
+REXCVAR_DEFINE_INT32(audio_sdl_device_frames, 0, "Audio",
+                     "Sample frames per device buffer asked of SDL (SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES); 0 = SDL's "
+                     "choice. iOS build 9: 256 (one game frame per device callback, instead of CoreAudio's 1024 = "
+                     "4 frames at once)")
+    .range(0, 4096);
 REXCVAR_DEFINE_INT32(audio_dump_output_s, 0, "Audio",
                      "Diagnostic: seconds of what the SDL driver delivers to the device (including the "
                      "silences from missing frames) that are saved to audio_output.wav; 0 = none");
@@ -72,6 +82,11 @@ std::atomic<uint64_t> total_frames_silence{0};
 std::atomic<uint64_t> total_callbacks{0};
 std::atomic<uint32_t> max_frames_per_callback{0};
 std::atomic<uint64_t> total_pump_drops{0};
+std::atomic<uint64_t> total_startup_silence{0};
+std::atomic<uint64_t> total_pump_catchups{0};
+bool seen_data = false;  // SDL's audio thread only
+std::mutex g_stream_mutex;
+SDL_AudioStream* g_stream = nullptr;  // the open output stream, for SetOutputPaused
 std::atomic<uint32_t> device_sample_frames{0};
 std::atomic<uint32_t> device_freq{0};
 std::chrono::steady_clock::time_point last_report_output{};
@@ -122,6 +137,13 @@ void RecordOutput(const float* data, int bytes, uint32_t channels) {
 }
 
 void CountFrame(bool silence) {
+  // build 9: silence before the game's first audio frame (the device runs from boot, through the launcher and the
+  // shader preparation) is not an underrun; builds 7/8 counted it as one (60 "underruns" already at the menus).
+  if (silence && !seen_data) {
+    total_startup_silence.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  seen_data = true;
   ++(silence ? frames_of_silence : frames_with_data);
   (silence ? total_frames_silence : total_frames_data).fetch_add(1, std::memory_order_relaxed);
   const auto now = std::chrono::steady_clock::now();
@@ -145,6 +167,13 @@ void CountFrame(bool silence) {
 
 }  // namespace
 
+void SetOutputPaused(bool paused) {
+  std::lock_guard<std::mutex> lock(g_stream_mutex);
+  if (!g_stream) return;
+  const bool ok = paused ? SDL_PauseAudioStreamDevice(g_stream) : SDL_ResumeAudioStreamDevice(g_stream);
+  REXAPU_WARN("[audio] output {} ({})", paused ? "paused" : "resumed", ok ? "ok" : SDL_GetError());
+}
+
 OutputStats GetOutputStats() {
   OutputStats o;
   o.frames_data = total_frames_data.load(std::memory_order_relaxed);
@@ -152,6 +181,8 @@ OutputStats GetOutputStats() {
   o.callbacks = total_callbacks.load(std::memory_order_relaxed);
   o.max_frames_per_callback = max_frames_per_callback.load(std::memory_order_relaxed);
   o.pump_drops = total_pump_drops.load(std::memory_order_relaxed);
+  o.frames_startup_silence = total_startup_silence.load(std::memory_order_relaxed);
+  o.pump_catchups = total_pump_catchups.load(std::memory_order_relaxed);
   o.device_sample_frames = device_sample_frames.load(std::memory_order_relaxed);
   o.device_freq = device_freq.load(std::memory_order_relaxed);
   return o;
@@ -181,6 +212,13 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
   sdl_initialized_ = true;
+
+  // build 9: the device buffer size. CoreAudio's default on iPhones is 1024 sample frames (21.3 ms), which asks the
+  // game for 4 frames at once; even with the pump that left the queue short at each callback (underruns climbing in
+  // the menus). 256 = one game frame a callback; SDL's AudioQueue then keeps ceil(15 ms / 5.33 ms) * 2 = 6 buffers.
+  if (const int32_t frames = REXCVAR_GET(audio_sdl_device_frames); frames > 0) {
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(frames).c_str());
+  }
 
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
@@ -246,6 +284,11 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
 
+  {
+    std::lock_guard<std::mutex> lock(g_stream_mutex);
+    g_stream = sdl_stream_;
+  }
+
   if (REXCVAR_GET(audio_sdl_pump)) {
     active_pump_ = true;
     pump_ = std::thread([this]() { Pump(); });
@@ -256,13 +299,34 @@ bool SDLAudioDriver::Initialize() {
 }
 
 void SDLAudioDriver::Pump() {
-#if defined(__APPLE__)
-  // ios-port (build 7): the pump paces the game's audio; keep it on a performance core ahead of the game threads.
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
   using Clock = std::chrono::steady_clock;
   const auto interval =
       std::chrono::nanoseconds(1'000'000'000ll * channel_samples_ / frame_frequency_);
+#if defined(__APPLE__)
+  // build 9: a Mach time-constraint (real-time) thread, as CoreAudio's own IO threads are: woken on its 5.333 ms
+  // period precisely, without spinning (builds 7/8: a user-interactive thread whose sleep_until wake-ups slipped,
+  // and late ticks were skipped, so fewer frames were asked for than the device used: underruns in the menus).
+  {
+    mach_timebase_info_data_t tb{};
+    mach_timebase_info(&tb);
+    const auto to_abs = [&](uint64_t ns) { return uint32_t(tb.numer ? ns * tb.denom / tb.numer : ns); };
+    const uint64_t period_ns = uint64_t(interval.count());
+    thread_time_constraint_policy_data_t policy{};
+    policy.period = to_abs(period_ns);
+    policy.computation = to_abs(300'000);       // 0.3 ms of work a period at most (a semaphore release)
+    policy.constraint = to_abs(period_ns / 2);  // done within half a period
+    policy.preemptible = 1;
+    const kern_return_t kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                                               reinterpret_cast<thread_policy_t>(&policy),
+                                               THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (kr != KERN_SUCCESS) {
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+      REXAPU_WARN("audio pump: time-constraint policy refused ({}), user-interactive QoS instead", int(kr));
+    } else {
+      REXAPU_WARN("audio pump: real-time (time-constraint) thread, period {} us", period_ns / 1000);
+    }
+  }
+#endif
   const size_t target = size_t(std::clamp(REXCVAR_GET(audio_sdl_pump_queue), 4, 16));
   // As the Switch pump (mk9-nx 2026-10-21): with the queue above target for this many ticks (~0.34 s: the device is
   // not consuming, e.g. a route change or an interruption), the oldest frame is dropped and one more requested, so
@@ -281,13 +345,22 @@ void SDLAudioDriver::Pump() {
     std::this_thread::sleep_until(deadline);
 #endif
     const auto now = Clock::now();
+    // build 9: ticks this wake-up is late for (0 normally). Each is a frame the device went on using: asked for
+    // now (at most 3 at once), instead of being skipped as before.
+    uint32_t owed = 1;
+    if (now >= deadline + interval) {
+      const auto late = uint32_t((now - deadline) / interval);
+      owed += std::min<uint32_t>(late, 2);
+      total_pump_catchups.fetch_add(std::min<uint32_t>(late, 2), std::memory_order_relaxed);
+    }
     size_t in_queue;
     {
       std::unique_lock<std::mutex> guard(frames_mutex_);
       in_queue = frames_queued_.size();
     }
     if (in_queue <= target) {
-      semaphore_->Release(1, nullptr);
+      const size_t room = target + 1 - in_queue;
+      semaphore_->Release(int32_t(std::min<size_t>(owed, room)), nullptr);
       stalled_ticks = 0;
     } else if (++stalled_ticks >= kStalledTicksBeforeDrop) {
       std::unique_lock<std::mutex> guard(frames_mutex_);
@@ -305,9 +378,9 @@ void SDLAudioDriver::Pump() {
     if (in_queue < 2) {
       semaphore_->Release(1, nullptr);  // the queue has emptied: one more to catch up
     }
-    deadline += interval;
-    if (now >= deadline) {
-      deadline = now + interval;  // more than one tick late: no catch-up burst
+    deadline += interval * owed;
+    if (now >= deadline + interval * 4) {
+      deadline = now + interval;  // a long stall (the app was suspended): restart the cadence, no burst
     }
   }
 }
@@ -345,6 +418,10 @@ void SDLAudioDriver::Shutdown() {
   if (pump_.joinable()) {
     active_pump_ = false;
     pump_.join();
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_stream_mutex);
+    if (g_stream == sdl_stream_) g_stream = nullptr;
   }
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
