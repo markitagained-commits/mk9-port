@@ -27,6 +27,7 @@
 #include <plume_render_interface_builders.h>
 
 #include "renut_engine/perf/frame_stats.h"
+#include "renut_engine/perf/mk9_perf.h"  // android-port (vc13): OnGpuSplit
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/render/format.h"  // android-port: g_decode_bc_on_cpu
 #include "renut_engine/gpu/backend/gpu_profile.h"
@@ -77,6 +78,16 @@
 #include "host_shaders/texture_mip_ps.dxil.h"
 #include "host_shaders/resolve_copy_ps.dxil.h"
 #endif
+
+// android-port (tester vc13): see detail::SubmitFrameWorkLocked (video_internal.h).
+#if defined(__ANDROID__)
+constexpr bool kSplitPresentDefault = true;
+#else
+constexpr bool kSplitPresentDefault = false;  // Android only for now (untested on MoltenVK / desktop)
+#endif
+REXCVAR_DEFINE_BOOL(mk9_split_present, kSplitPresentDefault, "MK9/Renderer",
+                    "Vulkan: submit the frame's work before the swapchain image is acquired, and the present pass on its "
+                    "own (the work never waits for the display; perf.txt splits GPU time into work and present)");
 
 REXCVAR_DEFINE_BOOL(sa2_renut_double_buffer, false, "SA2/Renderer",
                     "Renut's renderer: a swapchain of 2 images instead of 3 (input latency: a finished frame is shown at "
@@ -613,12 +624,15 @@ namespace {
 void CollectGpuTime(VideoState &s, uint32_t slot) {
   const uint32_t lists = s.timed_lists[slot];
   s.timed_lists[slot] = 0;
+  const uint32_t split = s.present_split[slot];
+  s.present_split[slot] = UINT32_MAX;
   plume::RenderQueryPool *pool = s.timestamps[slot].get();
   if (!pool || !lists)
     return;
   pool->queryResults();
   const uint64_t *ns = pool->getResults();
   uint64_t total = 0;
+  uint64_t present_ns = 0;  // android-port (vc13): the spans from the present list on (mk9_split_present)
   // android-port (vc10): a span with an unavailable end (0), a wrapped counter (end before start) or a span longer than
   // a second (a query from another frame) is left out, and a frame with no valid span reports nothing, instead of the
   // tens of thousands of seconds vc9's perf.txt showed.
@@ -628,11 +642,16 @@ void CollectGpuTime(VideoState &s, uint32_t slot) {
     const uint64_t b = ns[2 * i], e = ns[2 * i + 1];
     if (b != 0 && e > b && e - b < kMaxSpanNs) {
       total += e - b;
+      if (i >= split)
+        present_ns += e - b;
       ++valid;
     }
   }
-  if (valid != 0 && total < kMaxSpanNs)
+  if (valid != 0 && total < kMaxSpanNs) {
     frame_stats::OnGpuFrame(double(total) / 1e6);
+    if (split != UINT32_MAX)
+      mk9::perf::OnGpuSplit(double(total - present_ns) / 1e6, double(present_ns) / 1e6);
+  }
 }
 
 } // namespace
@@ -839,6 +858,38 @@ void SubmitAndWaitLocked(VideoState &s) {
   BeginListTiming(s);
 }
 
+bool SubmitFrameWorkLocked(VideoState &s) {
+  static const bool on = REXCVAR_GET(mk9_split_present);
+  if (!on || !s.list_open || IsDeko3D() || s.pending_list)
+    return false;
+  const uint32_t cur = s.frame;
+  if (s.kick_lists_used[cur] >= VideoState::kKickLists)
+    return false;
+  std::unique_ptr<plume::RenderCommandList> &next = s.kick_lists[cur][s.kick_lists_used[cur]];
+  if (!next) {
+    next = s.queue->createCommandList();
+    if (!next)
+      return false;
+  }
+  FinishRecordingLocked(s);
+  EndListTiming(s, false);
+  banjo::renut_gpu::record::Drain();
+  plume::RenderCommandList *current = SlotList(s, cur);
+  current->end();
+  PublishAll(s, cur);
+  const plume::RenderCommandList *lists[] = {current};
+  s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, nullptr);
+  ++s.kick_lists_used[cur];
+  s.slot_list[cur] = next.get();
+  s.command_list = banjo::renut_gpu::record::Wrap(next.get());
+  s.command_list->begin();
+  s.list_draws = 0;
+  ++s.list_generation;
+  s.present_split[cur] = s.timed_lists[cur];
+  BeginListTiming(s);
+  return true;
+}
+
 void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
                       plume::RenderCommandSemaphore *signal) {
   const uint32_t cur = s.frame;
@@ -970,6 +1021,10 @@ bool Video::CreateHostDevice() {
   static const bool double_buffer = REXCVAR_GET(sa2_renut_double_buffer);
   const uint32_t images = double_buffer ? 2u : kFramesInFlight + 1;
   RGPU_INFO("Swapchain: {} images{}", images, double_buffer ? " (sa2_renut_double_buffer)" : "");
+  // android-port (vc13): in perf.txt too: with 2 images a frame that misses a refresh waits a whole one, and the
+  // present pass (in the GPU's time) waits for the image the display still shows.
+  mk9::perf::Event("swapchain images: %u%s", images,
+                   double_buffer ? " (sa2_renut_double_buffer = true: a frame missing a refresh waits a whole one)" : "");
   s.swap_window = render_window;
   s.swap_images = images;
 #if defined(__SWITCH__)

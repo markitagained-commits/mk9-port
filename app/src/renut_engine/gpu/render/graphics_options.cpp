@@ -23,10 +23,12 @@ REXCVAR_DEFINE_STRING(renut_ambient_occlusion, "Half", "Nuts&Bolts/Graphics",
                       "or Full.")
     .allowed({"Half", "Full"});
 
+// android-port (tester vc13): "Off" turns the game's own anisotropy off too (Game keeps the up to 16:1 ratios the game
+// sets on its floors and walls; each anisotropic sample on Mali takes up to that many texel fetches).
 REXCVAR_DEFINE_STRING(renut_anisotropic_filtering, "Game", "Nuts&Bolts/Graphics",
-                      "Anisotropic texture filtering: the game's own, or at least 2x, 4x, 8x or "
-                      "16x.")
-    .allowed({"Game", "2x", "4x", "8x", "16x"});
+                      "Anisotropic texture filtering: Off (none, not even the game's own: cheapest), the game's own, or "
+                      "at least 2x, 4x, 8x or 16x.")
+    .allowed({"Off", "Game", "2x", "4x", "8x", "16x"});
 
 // sa2-nx (2026-10-20): "Game" by default: SA2's picture stays the console's (16-bit buffers change it).
 REXCVAR_DEFINE_STRING(renut_post_process_precision, "Game", "Nuts&Bolts/Graphics",
@@ -112,6 +114,9 @@ void LatchGraphicsOptionsLocked() {
   }
   const int anisotropy = std::atoi(REXCVAR_GET(renut_anisotropic_filtering).c_str());
   g_latched.min_anisotropy = anisotropy >= 2 ? uint32_t(anisotropy) : 1;
+  // android-port (vc13): Off = 0 (SamplerSlotUncached then disables anisotropy; the sampler memo keys on the value).
+  if (REXCVAR_GET(renut_anisotropic_filtering) == "Off")
+    g_latched.min_anisotropy = 0;
   g_latched.high_precision_post = REXCVAR_GET(renut_post_process_precision) != "Game";
 }
 

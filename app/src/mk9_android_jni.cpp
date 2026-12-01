@@ -49,10 +49,28 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_markita_mk9_MK9Activity_native
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_markita_mk9_MK9Activity_nativePerfStats(JNIEnv* env, jclass) {
   const bool on = mk9::perf::Running();
   const mk9::perf::Live l = mk9::perf::GetLive();
-  const jfloat values[6] = {l.fps, l.frame_ms, l.game_ms, l.render_ms, l.gpu_ms, on ? 1.0f : 0.0f};
-  jfloatArray out = env->NewFloatArray(6);
-  if (out) env->SetFloatArrayRegion(out, 0, 6, values);
+  // android-port (tester vc13): + {render thread CPU ms, guest draw translation ms, vkQueueSubmit ms, GPU game work ms,
+  // GPU present pass ms (-1: not split)} a frame.
+  const jfloat values[11] = {l.fps, l.frame_ms, l.game_ms, l.render_ms, l.gpu_ms, on ? 1.0f : 0.0f,
+                             l.render_cpu_ms, l.translate_ms, l.submit_ms, l.gpu_work_ms, l.gpu_present_ms};
+  jfloatArray out = env->NewFloatArray(11);
+  if (out) env->SetFloatArrayRegion(out, 0, 11, values);
   return out;
+}
+
+// android-port (tester vc13): the last second's three most expensive kinds of GPU work, one per line ("ms name").
+extern "C" JNIEXPORT jstring JNICALL Java_com_markita_mk9_MK9Activity_nativeGpuTop(JNIEnv* env, jclass) {
+  const mk9::perf::Live l = mk9::perf::GetLive();
+  return env->NewStringUTF(l.gpu_top);
+}
+
+namespace renut::gpu {
+uint32_t OutputSizePacked();  // present.cpp: the swapchain's image size, width << 16 | height
+}
+
+// android-port (tester vc13): the swapchain (output) size, width << 16 | height (0 before the first swapchain).
+extern "C" JNIEXPORT jint JNICALL Java_com_markita_mk9_MK9Activity_nativeOutputSize(JNIEnv*, jclass) {
+  return jint(renut::gpu::OutputSizePacked());
 }
 
 // The activity is finishing: the profiler's summary and samples written now (logs/perf.txt, logs/perf_samples.txt).

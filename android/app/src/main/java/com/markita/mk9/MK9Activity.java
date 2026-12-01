@@ -249,6 +249,10 @@ public class MK9Activity extends SDLActivity {
     private static native void nativeSetThermal(int status, float batteryC);
     /** tester vc11: the game's render resolution, width << 16 | height (0 before the first frame). */
     private static native int nativeRenderSize();
+    /** tester vc13: the swapchain (output) size, width << 16 | height. */
+    private static native int nativeOutputSize();
+    /** tester vc13: the last second's 3 most expensive kinds of GPU work, "ms name" per line. */
+    private static native String nativeGpuTop();
 
     private final Handler overlayHandler = new Handler(Looper.getMainLooper());
     private TextView overlay;
@@ -331,7 +335,7 @@ public class MK9Activity extends SDLActivity {
         }
         try {
             float[] p = nativePerfStats();
-            if (p != null && p.length == 6 && p[5] > 0 && p[0] > 0) {
+            if (p != null && p.length >= 6 && p[5] > 0 && p[0] > 0) {
                 // Which of the three is the limit: the largest against the 16.7 ms budget.
                 String limit;
                 int color;
@@ -342,10 +346,26 @@ public class MK9Activity extends SDLActivity {
                 else { limit = "GAME-THREAD-BOUND"; color = Color.rgb(255, 200, 80); }
                 sb.append(String.format(Locale.ROOT, "\ngame %.1f | render %.1f | GPU %s ms", p[2], p[3],
                         gpu >= 0 ? String.format(Locale.ROOT, "%.1f", gpu) : "n/a"));
+                // vc13: per-frame CPU of the render thread's parts, and the GPU split into game work / present pass.
+                if (p.length >= 11) {
+                    sb.append(String.format(Locale.ROOT, "\nCPU render %.1f (xlate %.1f, submit %.2f)", p[6], p[7], p[8]));
+                    if (p[9] >= 0) {
+                        sb.append(String.format(Locale.ROOT, "\nGPU work %.1f + present %.1f", p[9], p[10]));
+                    }
+                }
                 sb.append('\n');
                 start = sb.length();
                 sb.append(limit);
                 sb.setSpan(new ForegroundColorSpan(color), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                try {
+                    String top = nativeGpuTop();
+                    if (top != null && !top.isEmpty()) {
+                        start = sb.length();
+                        sb.append("\n").append(top);
+                        sb.setSpan(new RelativeSizeSpan(0.85f), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                } catch (UnsatisfiedLinkError ignored) {
+                }
             }
         } catch (UnsatisfiedLinkError ignored) {
         }
@@ -355,8 +375,18 @@ public class MK9Activity extends SDLActivity {
             if (rs != 0) last.append(String.format(Locale.ROOT, "%dx%d", (rs >>> 16) & 0xffff, rs & 0xffff));
         } catch (UnsatisfiedLinkError ignored) {
         }
+        try {
+            int os = nativeOutputSize();  // vc13: the swapchain, scaled to the screen by the compositor
+            if (os != 0) last.append(last.length() > 0 ? " -> " : "").append((os >>> 16) & 0xffff).append('x').append(os & 0xffff);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
         if (overlayW > 0 && overlayH > 0) {
             last.append(last.length() > 0 ? " -> " : "").append(overlayW).append('x').append(overlayH);
+        }
+        try {  // vc13: the panel's refresh rate now (a 90 Hz panel left at 90 shows 60 fps pacing as 1-2 refreshes)
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            if (d != null) last.append(String.format(Locale.ROOT, " | %.0f Hz", d.getRefreshRate()));
+        } catch (RuntimeException ignored) {
         }
         long rssKb = residentKb();
         if (rssKb > 0) last.append(String.format(Locale.ROOT, " | RAM %d MB", rssKb / 1024));

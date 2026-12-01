@@ -35,6 +35,8 @@
 
 #include <plume_perf.h>
 #include <rex/cvar.h>
+
+#include "renut_engine/gpu/backend/gpu_profile.h"  // android-port (vc13): GPU time by kind of work
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 
@@ -52,6 +54,10 @@ REXCVAR_DEFINE_INT32(mk9_perf_sample_hz, 200, "MK9",
 // banjo_renut_tuning.cpp: the persistent pipeline cache written now (android-port, vc8).
 namespace banjo::renut_gpu {
 void SavePipelineCacheNow(const char *why);
+}
+
+namespace renut::gpu {
+uint32_t OutputSizePacked();  // present.cpp (android-port vc13): the swapchain's size, width << 16 | height
 }
 
 namespace mk9::perf {
@@ -77,6 +83,8 @@ struct Acc {
   uint64_t render_cpu_ns = 0;
   uint32_t gpu_frames = 0;
   double gpu_ms = 0, gpu_ms_max = 0;
+  uint32_t split_frames = 0;  // android-port (vc13): frames with the work / present split
+  double gpu_work_ms = 0, gpu_present_ms = 0;
   uint32_t over20 = 0, over34 = 0;
   std::array<uint16_t, 8192> frame_us10{};  // frame times in 10 us units (the window's percentiles)
   uint32_t frame_count = 0;
@@ -402,8 +410,18 @@ void WriteWindow(double seconds) {
     s.win = Acc{};
   }
   std::array<uint64_t, pp::kCounterCount> c{};
-  for (uint32_t i = 0; i < pp::kCounterCount; ++i)
-    c[i] = pp::g_counters[i].exchange(0, std::memory_order_relaxed);
+  // android-port (vc13): the counters keep running (the overlay's 1 s view reads them too); the window takes the
+  // difference to its last reading. The two maxima are still taken and reset here.
+  static std::array<uint64_t, pp::kCounterCount> base{};
+  for (uint32_t i = 0; i < pp::kCounterCount; ++i) {
+    if (i == pp::kPipelineCreateMaxNs || i == pp::kDecodeQueueMax) {
+      c[i] = pp::g_counters[i].exchange(0, std::memory_order_relaxed);
+      continue;
+    }
+    const uint64_t v = pp::g_counters[i].load(std::memory_order_relaxed);
+    c[i] = v - base[i];
+    base[i] = v;
+  }
 
   std::unique_lock totals_lock(s.totals_mutex);
   RunTotals &t = s.total;
@@ -470,6 +488,32 @@ void WriteWindow(double seconds) {
              a.gpu_ms_max);
   else
     o += "  GPU          : no timestamp results this window (queries unsupported or not yet read back)\n";
+  // android-port (tester vc13): per-frame CPU next to the GPU, the work / present split, the GPU by kind of work.
+  o += Fmt("  cpu/frame    : game thread %.2f ms CPU | render thread %.2f ms CPU (%.2f busy) of it: guest draw translation "
+           "%.2f, descriptor writes %.2f, vkQueueSubmit %.2f, texture untile/decode %.2f | vkAcquire %.2f + vkQueuePresent "
+           "%.2f (blocked, not CPU work)\n",
+           game_cpu, render_cpu, render_busy, draw_ms, desc_ms, submit_ms, tex_ms, acquire_ms, present_ms);
+  if (a.split_frames)
+    o += Fmt("  GPU split    : game work %.2f ms + present pass %.2f ms a frame (%u frames; the present part includes any "
+             "wait for the swapchain image; output %ux%u)\n",
+             a.gpu_work_ms / a.split_frames, a.gpu_present_ms / a.split_frames, a.split_frames,
+             renut::gpu::OutputSizePacked() >> 16, renut::gpu::OutputSizePacked() & 0xFFFF);
+  {
+    uint64_t timed = 0;
+    const auto kinds = renut::gpu::gpu_profile::TakeWindow(false, 14, &timed);
+    if (timed && !kinds.empty()) {
+      double sum = 0;
+      for (const auto &k : kinds) sum += k.ms;
+      o += Fmt("  GPU by pass  : %llu timed frames; top kinds %.2f ms a frame (timestamps on pass boundaries):\n",
+               (unsigned long long)timed, sum);
+      for (const auto &k : kinds) {
+        if (k.draws > 0)
+          o += Fmt("      %7.3f ms  %s  (%.1f draws)\n", k.ms, k.name.c_str(), k.draws);
+        else
+          o += Fmt("      %7.3f ms  %s\n", k.ms, k.name.c_str());
+      }
+    }
+  }
   o += Fmt("  blocked      : acquire %.2f ms, present %.2f ms, pacing sleep %.2f ms, GPU fence waits %.2f ms (%.1f) "
            "a render frame\n",
            acquire_ms, present_ms, pacing_ms, fence_ms, c[pp::kFenceWaits] / rf);
@@ -676,6 +720,34 @@ void UpdateLive() {
   }
   if (a.render_frames) l.render_ms = float(a.render_busy_ms / a.render_frames);
   l.gpu_ms = a.gpu_frames ? float(a.gpu_ms / a.gpu_frames) : -1.f;
+  // android-port (vc13): the render thread's parts from the counters' last second (they keep running).
+  {
+    static uint64_t prev_translate = 0, prev_submit = 0;
+    const uint64_t tr = pp::g_counters[pp::kDrawTranslateNs].load(std::memory_order_relaxed);
+    const uint64_t su = pp::g_counters[pp::kSubmitNs].load(std::memory_order_relaxed);
+    if (a.render_frames) {
+      l.render_cpu_ms = float(a.render_cpu_ns / 1e6 / a.render_frames);
+      l.translate_ms = float((tr - prev_translate) / 1e6 / a.render_frames);
+      l.submit_ms = float((su - prev_submit) / 1e6 / a.render_frames);
+    }
+    prev_translate = tr;
+    prev_submit = su;
+  }
+  if (a.split_frames) {
+    l.gpu_work_ms = float(a.gpu_work_ms / a.split_frames);
+    l.gpu_present_ms = float(a.gpu_present_ms / a.split_frames);
+  }
+  {
+    const auto kinds = renut::gpu::gpu_profile::TakeWindow(true, 3, nullptr);
+    std::string top;
+    for (const auto &k : kinds) {
+      std::string name = k.name;
+      if (name.rfind("draws ", 0) == 0) name = name.substr(6);  // "640x360 color+depth"
+      if (name.size() > 26) name.resize(26);
+      top += Fmt("%s%.1f %s", top.empty() ? "" : "\n", k.ms, name.c_str());
+    }
+    std::snprintf(l.gpu_top, sizeof(l.gpu_top), "%s", top.c_str());
+  }
   std::lock_guard lock(s.live_mutex);
   s.live_out = l;
 }
@@ -805,6 +877,17 @@ void OnGpuFrame(double ms) {
     ++a->gpu_frames;
     a->gpu_ms += ms;
     a->gpu_ms_max = std::max(a->gpu_ms_max, ms);
+  }
+}
+
+void OnGpuSplit(double work_ms, double present_ms) {
+  if (!Enabled()) return;
+  State &s = S();
+  std::lock_guard lock(s.mutex);
+  for (Acc *a : {&s.win, &s.live}) {
+    ++a->split_frames;
+    a->gpu_work_ms += work_ms;
+    a->gpu_present_ms += present_ms;
   }
 }
 

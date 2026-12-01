@@ -96,7 +96,18 @@ REXCVAR_DEFINE_STRING(renut_present_mode, "mailbox", "Nuts&Bolts/Graphics",
 #if defined(__ANDROID__)
 namespace plume {
 extern std::atomic<bool> VulkanSwapChainPreferMailbox;  // plume_vulkan.cpp (the Vulkan back end: Android's)
+extern std::atomic<uint32_t> VulkanSwapChainShortSideLimit;  // android-port (vc13)
 }
+
+// android-port (tester vc13): the swapchain's size. The game renders at renut_resolution (360p on the lowest preset)
+// and the present pass scales it to the swapchain; at the panel's own 2340x1080 that pass, its letterbox clear and the
+// touch overlay fill 2.5 million pixels a frame, ~11x the 360p frame itself, and the compositor then copies and rotates
+// a buffer of that size too. A smaller swapchain is scaled to the panel by the compositor (Android's swapchain is
+// SCALE_TO_WINDOW), normally on the display hardware's scaler. Values are the shorter side of the swapchain.
+REXCVAR_DEFINE_STRING(mk9_output_resolution, "native", "MK9/Renderer",
+                      "Swapchain (output) size, its shorter side: native (the panel's), 1080p, 900p, 720p or 540p. The "
+                      "compositor scales it to the screen. The quality preset sets it (lowest: 540p)")
+    .allowed({"native", "1080p", "900p", "720p", "540p"});
 #endif
 
 namespace renut::gpu {
@@ -138,6 +149,8 @@ std::atomic<bool> g_android_background{false};
 // The window's safe area (display cut-out, system bars and gesture insets as SDL reports them) as fractions of
 // the window: left, top, right, bottom. Written by the event watch, read at present.
 std::atomic<float> g_safe_inset[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+// android-port (vc13): the swapchain images' size (the perf overlay's "out" size).
+std::atomic<uint32_t> g_output_w{0}, g_output_h{0};
 // The surface changed size (rotation, split screen, fold): the next present rebuilds the swapchain.
 std::atomic<bool> g_android_surface_changed{false};
 
@@ -208,6 +221,7 @@ void ApplyAndroidFrameRate(ANativeWindow *window) {
   // 1 = ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE; 0 Hz = no preference (uncapped).
   const int32_t result = set_frame_rate(window, cap > 0 ? float(cap) : 0.0f, int8_t(1));
   RGPU_INFO("Frame rate hint: {} Hz fixed source -> {}", cap, result);
+  mk9::perf::Event("frame rate hint: ANativeWindow_setFrameRate(%d Hz, fixed source) -> %d", int(cap), int(result));
 }
 
 void DropSwapChainLocked(VideoState &s, const char *why) {
@@ -219,8 +233,20 @@ void DropSwapChainLocked(VideoState &s, const char *why) {
   RGPU_INFO("Swapchain dropped ({})", why);
 }
 
+// mk9_output_resolution into plume's limit (a change rebuilds the swapchain: needsResize compares it).
+void ApplyOutputResolution() {
+  const std::string &v = REXCVAR_GET(mk9_output_resolution);
+  const uint32_t limit = v == "1080p" ? 1080u : v == "900p" ? 900u : v == "720p" ? 720u : v == "540p" ? 540u : 0u;
+  if (plume::VulkanSwapChainShortSideLimit.load(std::memory_order_relaxed) != limit) {
+    plume::VulkanSwapChainShortSideLimit.store(limit, std::memory_order_relaxed);
+    mk9::perf::Event("output resolution %s (swapchain shorter side %s)", v.c_str(),
+                     limit ? std::to_string(limit).c_str() : "= the window's");
+  }
+}
+
 // True when there is a swapchain on the current window to present to.
 bool AndroidSurfaceLocked(VideoState &s) {
+  ApplyOutputResolution();
   static bool watching = [] {
     SDL_AddEventWatch(AndroidLifecycleWatch, nullptr);
     return true;
@@ -241,8 +267,11 @@ bool AndroidSurfaceLocked(VideoState &s) {
     }
     s.swap_window = current;
     ApplyAndroidFrameRate(static_cast<ANativeWindow *>(current));
-    if (detail::CreateSwapChainLocked(s) && s.swap_chain)
+    if (detail::CreateSwapChainLocked(s) && s.swap_chain) {
       RGPU_INFO("Swapchain: made for the app's window ({}x{})", s.swap_chain->getWidth(), s.swap_chain->getHeight());
+      g_output_w.store(s.swap_chain->getWidth(), std::memory_order_relaxed);
+      g_output_h.store(s.swap_chain->getHeight(), std::memory_order_relaxed);
+    }
     else
       s.swap_chain.reset();
   }
@@ -260,6 +289,10 @@ void RebuildSwapChain(VideoState &s) {
     if (s.swap_chain->getWidth() && s.swap_chain->getHeight())
       RGPU_ERROR("Swapchain resize failed");  // 0x0 while minimized is expected
   }
+#if defined(__ANDROID__)
+  g_output_w.store(s.swap_chain->getWidth(), std::memory_order_relaxed);
+  g_output_h.store(s.swap_chain->getHeight(), std::memory_order_relaxed);
+#endif
 }
 
 struct FrameFit {
@@ -647,6 +680,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     return;
   }
 
+  // android-port (tester vc13, mk9_split_present): the frame's work goes to the GPU before the acquire.
+  detail::SubmitFrameWorkLocked(s);
+
   plume::RenderCommandSemaphore *acquire = s.acquire_semaphores[s.frame].get();
   uint32_t image_index = 0;
   auto acquire_image = [&] {
@@ -769,6 +805,15 @@ void Video::SetGammaRamp(const uint8_t *big_endian_words) {
     std::memcpy(g.words, big_endian_words, sizeof(g.words));
   }
   g.version.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// android-port (vc13): the swapchain's image size (0x0 before the first one; Android only).
+uint32_t OutputSizePacked() {
+#if defined(__ANDROID__)
+  return g_output_w.load(std::memory_order_relaxed) << 16 | (g_output_h.load(std::memory_order_relaxed) & 0xFFFF);
+#else
+  return 0;
+#endif
 }
 
 uint64_t Video::PresentCount() {

@@ -137,6 +137,9 @@ struct VideoState {
   std::unique_ptr<plume::RenderQueryPool> timestamps[kFramesInFlight];
   uint32_t timed_lists[kFramesInFlight] = {};  // pairs begun in the slot's frame
   bool timing_open = false;                    // the open list wrote its first timestamp
+  // android-port (tester vc13, mk9_split_present): the timed list index at which the slot's present list begins
+  // (UINT32_MAX: the frame went out as one list). The lists before it are the game's work, the rest the present pass.
+  uint32_t present_split[kFramesInFlight] = {UINT32_MAX, UINT32_MAX};
   // Swapchain; present semaphores are per swapchain image (a binary semaphore
   // can only be re-signalled once its image has been re-acquired).
   std::unique_ptr<plume::RenderSwapChain> swap_chain;

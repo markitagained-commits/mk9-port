@@ -2058,6 +2058,10 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
     desc.anisotropyEnabled = true;
     desc.maxAnisotropy = min_anisotropy;
   }
+  if (min_anisotropy == 0) {  // android-port (vc13): renut_anisotropic_filtering = Off
+    desc.anisotropyEnabled = false;
+    desc.maxAnisotropy = 1;
+  }
   desc.minLOD = float(fetch.MinMipLevel());
   desc.maxLOD = fetch.MipFilter() == TextureFilter::BaseMap ? float(fetch.MinMipLevel())
                                                             : float(fetch.MaxMipLevel());

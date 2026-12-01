@@ -13,7 +13,9 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace renut::gpu {
 struct VideoState;
@@ -41,6 +43,16 @@ void Collect(VideoState &s, uint32_t slot);
 
 // banjo-nx (2026-10-19, render-thread proposal 7): whether the frame being recorded is timed (set by BeginList): labels
 // are worked out only for timed frames (with the per-shader breakdown, one frame in four).
+// android-port (tester vc13): the GPU time by kind since the last call (overlay: the overlay's own window), ms per
+// timed frame, largest first, at most 'max'; 'frames' gets the frames timed. Any thread. With the tester's profiler
+// (mk9_perf) running, every frame is timed even with renut_gpu_profile at 0.
+struct KindTime {
+  std::string name;
+  double ms = 0;
+  double draws = 0;  // draws a frame counted under the kind (draw kinds only)
+};
+std::vector<KindTime> TakeWindow(bool overlay, uint32_t max, uint64_t *frames);
+
 extern bool g_recording_timed;
 inline bool Timed() { return g_recording_timed; }
 

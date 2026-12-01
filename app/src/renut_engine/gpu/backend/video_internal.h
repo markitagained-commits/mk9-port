@@ -48,6 +48,13 @@ void FinishRecordingLocked(VideoState &s);
 // in the same slot: for results the CPU needs before recording goes on.
 void SubmitAndWaitLocked(VideoState &s);
 
+// android-port (tester vc13, mk9_split_present): before the present acquires a swapchain image, the frame's work so
+// far goes to the GPU in its own submission (no semaphore, no fence: the slot's last submission carries the fence) and
+// the present pass records into a kick list of the slot. The work then never waits behind the acquire semaphore (a
+// driver that holds a whole submission until its wait semaphore signals would keep the GPU idle until the display
+// gives an image back), and the GPU time splits into work and present. False when nothing was split.
+bool SubmitFrameWorkLocked(VideoState &s);
+
 // Waits for a slot's submitted list, if it has one (its fence is waited only
 // once), ahead of the slot's reuse.
 void WaitSlotLocked(VideoState &s, uint32_t slot);

@@ -77,18 +77,25 @@ public class SettingsActivity extends Activity {
 
         list = col;
         section("Quality");
-        option("Quality preset", "mk9_quality_preset", "auto", c("Auto", q("auto")), c("Low 360p", q("low")),
+        option("Quality preset", "mk9_quality_preset", "auto", c("Auto", q("auto")), c("Lowest 360p", q("low")),
                 c("Low 540p", q("low720")), c("Medium 720p", q("medium")), c("High 720p", q("high")));
         list.addView(text("Every preset runs at 60 fps (MK9's game logic is 60 Hz); lower presets lower the resolution "
-                + "and the GPU memory instead.", 12, Color.rgb(150, 150, 150)));
+                + "and the GPU memory instead. Lowest: 360p, 540p output, no anisotropic filtering.", 12,
+                Color.rgb(150, 150, 150)));
         option("Internal resolution", "renut_resolution", null, c("Preset", null), c("360p", q("360p")),
                 c("480p", q("480p")), c("540p", q("540p")), c("680p", q("680p")), c("720p", q("720p")), c("1080p", q("1080p")));
         list.addView(text("Takes effect the next time the game starts.", 12, Color.rgb(150, 150, 150)));
         option("Frame rate", "mk9_fps_cap", null, c("60 fps (paced)", null), c("Uncapped (testing)", "0"));
         option("Texture memory budget", "mk9_gpu_memory_budget_mb", null, c("Preset", null), c("192 MB", "192"),
                 c("256 MB", "256"), c("320 MB", "320"), c("384 MB", "384"), c("512 MB", "512"), c("Driver", "0"));
-        option("Anisotropic filtering", "renut_anisotropic_filtering", "Game", c("Off", q("Game")), c("2x", q("2x")),
-                c("4x", q("4x")), c("8x", q("8x")));
+        // vc13: "Off" is really off now (the game's own anisotropy too); "Game's own" was labelled Off before.
+        option("Anisotropic filtering", "renut_anisotropic_filtering", null, c("Preset", null), c("Off", q("Off")),
+                c("Game's own", q("Game")), c("2x", q("2x")), c("4x", q("4x")), c("8x", q("8x")));
+        option("Output resolution", "mk9_output_resolution", null, c("Preset", null), c("540p", q("540p")),
+                c("720p", q("720p")), c("900p", q("900p")), c("1080p", q("1080p")), c("Native", q("native")));
+        list.addView(text("The size the picture is scaled to before the screen's own scaler stretches it to the panel. "
+                + "Lower is cheaper for the GPU (the scan-out and the touch overlay are drawn at this size).", 12,
+                Color.rgb(150, 150, 150)));
         option("Anti-aliasing (MSAA)", "sa2_renut_msaa", "0", c("Off", "0"), c("2x", "2"), c("4x", "4"));
         option("Shadow resolution", "renut_shadow_resolution", "Resolution", c("Console (1x)", q("1x")),
                 c("Follow resolution", q("Resolution")), c("2x", q("2x")));
@@ -105,6 +112,8 @@ public class SettingsActivity extends Activity {
                 c("FIFO (queued)", q("fifo")));
         option("Swapchain images", "sa2_renut_double_buffer", "false", c("3 (smoother)", "false"),
                 c("2 (less latency)", "true"));
+        list.addView(text("With 2 images a frame that misses a refresh waits a whole one and the GPU can sit idle "
+                + "waiting for the display: keep 3 while the game is not at a steady 60.", 12, Color.rgb(150, 150, 150)));
         prefOption("Sustained performance mode", PREF_SUSTAINED, true,
                 "Steady clocks for long sessions instead of bursts that throttle (where the phone supports it).");
         prefOption("FPS counter", PREF_OVERLAY, overlayDefault(this),

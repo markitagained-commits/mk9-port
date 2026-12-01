@@ -102,3 +102,23 @@ The FPS counter overlay (on by default in the tester) adds `game X ms | render Y
   first 6 frames of each movie only.
 - Note on `don't-care` in the passes line: it counts LOAD ops. The learned depth STORE skip shows as `depth stores
   dropped` in the pass breaks line.
+
+## Tester vc13 additions (GPU cost work)
+
+- `GPU by pass` (perf.txt, every 5 s): the GPU time per frame by kind of work (Renut's `gpu_profile` labels: `draws
+  WxH color|color+depth|depth` per render target, `resolves`, `depth resolves`, `texture uploads`, `resolve host mip
+  levels`, `present and overlays`, `other`), with draws a frame. On whenever the profiler runs (the tester), not only
+  with `renut_gpu_profile`. plume writes a timestamp asked for inside an open render pass right after that pass ends,
+  so every span falls on a pass boundary (a timestamp inside a pass on a tiler measures the binning, not the pass).
+- `GPU split`: with `mk9_split_present` (Android default on) the frame's work is submitted before the swapchain image
+  is acquired and the present pass is its own submission; the line gives game work ms + present pass ms (the present
+  part includes any wait for the image) and the output (swapchain) size.
+- `cpu/frame`: game thread CPU, render thread CPU / busy, and of it guest draw translation, descriptor writes,
+  vkQueueSubmit, texture untile/decode; acquire / present blocking shown apart (not CPU work).
+- Events: `swapchain: window WxH, images WxH (short side limit N; surface extents ...)`, `output resolution ...`,
+  `swapchain images: N`, `frame rate hint: ...`.
+- Overlay: `CPU render X (xlate Y, submit Z)`, `GPU work A + present B`, the three most expensive GPU kinds of the last
+  second, render size -> output size -> screen size, panel refresh rate.
+- Settings: `mk9_output_resolution` (native / 1080p / 900p / 720p / 540p: the swapchain's shorter side; the
+  compositor scales it to the panel), `renut_anisotropic_filtering = Off` (no anisotropy at all; `Game` keeps the
+  game's own). Lowest preset (`low`): 360p, 540p output, anisotropy off.

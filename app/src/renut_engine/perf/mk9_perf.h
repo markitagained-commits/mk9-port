@@ -29,6 +29,9 @@ void OnGameFrame();
 void OnRenderFrame(double busy_ms);
 // A frame's GPU time from the timestamp queries (video.cpp).
 void OnGpuFrame(double ms);
+// android-port (tester vc13, mk9_split_present): the same frame's GPU time split into the game's work (every list
+// before the present) and the present pass (scan-out, letterbox, overlays, plus any wait on the swapchain image).
+void OnGpuSplit(double work_ms, double present_ms);
 // The game thread waited 'ms' for the render thread (frame_stats::OnGameThreadWait).
 void OnGameWait(double ms);
 // The render thread, as it starts: its CPU time is sampled too.
@@ -59,6 +62,11 @@ void SetThermal(int status, float battery_c);
 // The overlay's line: the last second's averages.
 struct Live {
   float fps = 0, frame_ms = 0, game_ms = 0, render_ms = 0, gpu_ms = -1;  // gpu_ms < 0: no GPU timestamps
+  // android-port (tester vc13): per frame CPU: the render thread's own CPU time, of its busy time the guest draw
+  // translation and vkQueueSubmit; GPU split (work / present pass, -1: not split); the top GPU kinds, one per line
+  // ("ms name"), of the last second.
+  float render_cpu_ms = 0, translate_ms = 0, submit_ms = 0, gpu_work_ms = -1, gpu_present_ms = -1;
+  char gpu_top[192] = {};
 };
 Live GetLive();
 

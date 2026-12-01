@@ -267,6 +267,12 @@ namespace plume {
         uint64_t presentCount = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        // android-port (tester vc13): the window size the swapchain was made for (width/height above are the images',
+        // smaller when VulkanSwapChainShortSideLimit asks for a reduced output; the compositor scales them up), and the
+        // limit it was made with (needsResize compares both).
+        uint32_t sourceWidth = 0;
+        uint32_t sourceHeight = 0;
+        uint32_t appliedShortSideLimit = 0;
         VkSwapchainCreateInfoKHR createInfo = {};
         VkSurfaceFormatKHR pickedSurfaceFormat = {};
         RenderFormat pickedRenderFormat = RenderFormat::UNKNOWN;  // android-port: what the images really are
@@ -468,6 +474,11 @@ namespace plume {
         const VulkanFramebuffer *barrierEndedFramebuffer = nullptr;
         // vkCmdSetBlendConstants in order with the deferred pass (Renut sets it through the raw command buffer).
         void setBlendConstants(const float rgba[4]);
+        // android-port (tester vc13): timestamps asked for while a render pass is open are written right after it ends
+        // (a timestamp inside a pass on a tiler measures the binning, not the pass): the profile's spans then fall on
+        // pass boundaries.
+        struct PostPassTimestamp { VkQueryPool pool; uint32_t index; };
+        std::vector<PostPassTimestamp> postPassTimestamps;
         void setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex);
     };
 

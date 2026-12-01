@@ -64,6 +64,12 @@ namespace plume {
     // newest finished frame is shown at the next refresh, nothing queues). Read at setVsyncEnabled; the app sets it.
     std::atomic<bool> VulkanSwapChainPreferMailbox{false};
 
+    // android-port (tester vc13): the swapchain images' shorter side at most this many pixels (0 = the window's own
+    // size). Android's swapchain takes any extent from 1x1 up (the platform sets the buffer size to the extent and the
+    // scaling mode to SCALE_TO_WINDOW), and the compositor scales the buffer to the window: the present pass (scan-out,
+    // letterbox, touch overlay) then fills e.g. 1170x540 instead of 2340x1080. Read at resize; the app sets it.
+    std::atomic<uint32_t> VulkanSwapChainShortSideLimit{0};
+
     // Persistent pipeline cache (ConfigureVulkanPipelineCache).
 
     static std::string PipelineCachePath;
@@ -2920,11 +2926,25 @@ namespace plume {
 
     bool VulkanSwapChain::resize() {
         getWindowSize(width, height);
+        sourceWidth = width;
+        sourceHeight = height;
+        appliedShortSideLimit = VulkanSwapChainShortSideLimit.load(std::memory_order_relaxed);
 
         // Don't recreate the swap chain at all if the window doesn't have a valid size.
         if ((width == 0) || (height == 0)) {
             return false;
         }
+#if defined(__ANDROID__)
+        // android-port (tester vc13): a reduced output (VulkanSwapChainShortSideLimit), same aspect as the window.
+        if (appliedShortSideLimit != 0) {
+            const uint32_t shortSide = std::min(width, height);
+            if (shortSide > appliedShortSideLimit) {
+                const double k = double(appliedShortSideLimit) / double(shortSide);
+                width = std::max<uint32_t>(1, uint32_t(std::lround(double(width) * k)));
+                height = std::max<uint32_t>(1, uint32_t(std::lround(double(height) * k)));
+            }
+        }
+#endif
 
         // Destroy resources tied to the current swap chain.
 #if defined(__SWITCH__)
@@ -2941,6 +2961,16 @@ namespace plume {
         // (e.g., due to window decorations, compositor behavior, or timing issues).
         width = std::clamp(width, surfaceCapabilities.minImageExtent.width, surfaceCapabilities.maxImageExtent.width);
         height = std::clamp(height, surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.height);
+#if defined(__ANDROID__)
+        {
+            char line[256];
+            snprintf(line, sizeof(line), "swapchain: window %ux%u, images %ux%u (short side limit %u; surface extents min %ux%u max %ux%u current %ux%u)",
+                     sourceWidth, sourceHeight, width, height, appliedShortSideLimit, surfaceCapabilities.minImageExtent.width,
+                     surfaceCapabilities.minImageExtent.height, surfaceCapabilities.maxImageExtent.width, surfaceCapabilities.maxImageExtent.height,
+                     surfaceCapabilities.currentExtent.width, surfaceCapabilities.currentExtent.height);
+            PlumePerfEvent(line);
+        }
+#endif
 
         createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         createInfo.surface = surface;
@@ -3020,7 +3050,9 @@ namespace plume {
     bool VulkanSwapChain::needsResize() const {
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
-        return (vk == VK_NULL_HANDLE) || (windowWidth != width) || (windowHeight != height) || (requiredPresentMode != createdPresentMode);
+        // android-port (tester vc13): against the window size it was made for (the images may be smaller) and the output limit.
+        return (vk == VK_NULL_HANDLE) || (windowWidth != sourceWidth) || (windowHeight != sourceHeight) || (requiredPresentMode != createdPresentMode) ||
+               (appliedShortSideLimit != VulkanSwapChainShortSideLimit.load(std::memory_order_relaxed));
     }
 
     void VulkanSwapChain::setVsyncEnabled(bool vsyncEnabled) {
@@ -3692,6 +3724,7 @@ namespace plume {
         pendingLoadKey = 0;
         passDeferred = false;  // android-port (vc12)
         deferredOps.clear();
+        postPassTimestamps.clear();  // android-port (vc13)
         hoistedImageBarriers.clear();
         hoistedSrcStages = 0;
         hoistedDstStages = 0;
@@ -4894,6 +4927,11 @@ namespace plume {
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
         const VkQueryPool pool = interfaceQueryPool->vk;
+        // android-port (tester vc13): not inside an open pass: after its end (endActiveRenderPass).
+        if (activeRenderPass != VK_NULL_HANDLE) {
+            postPassTimestamps.push_back({pool, queryIndex});
+            return;
+        }
         rec([pool, queryIndex](VkCommandBuffer cb, const uint8_t *) { vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, queryIndex); });
     }
 
@@ -5046,6 +5084,11 @@ namespace plume {
             }
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
+            // android-port (tester vc13): the timestamps asked for during the pass, on its boundary.
+            for (const PostPassTimestamp &t : postPassTimestamps) {
+                vkCmdWriteTimestamp(vk, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool, t.index);
+            }
+            postPassTimestamps.clear();
             barrierEndedFramebuffer = (reason == PassBreak::Barrier) ? targetFramebuffer : nullptr;
             // android-port (tester vc10): what the pass left behind, and why it ended.
             if (const VulkanFramebuffer *fb = targetFramebuffer) {
