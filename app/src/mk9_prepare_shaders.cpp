@@ -101,6 +101,7 @@ bool Enabled() { return REXCVAR_GET(mk9_prepare_shaders); }
 
 void Start(rex::ui::ImGuiDrawer* drawer, std::function<void()> done) {
   g_start = std::chrono::steady_clock::now();
+  mk9::hitch::SetPhase("preparing shaders");
   g_footprint_start = mk9::hitch::FootprintMb();
   if (drawer) g_dialog = std::make_unique<PrepareDialog>(drawer);
   std::thread([done = std::move(done)] {
@@ -119,6 +120,7 @@ void Start(rex::ui::ImGuiDrawer* drawer, std::function<void()> done) {
     mk9::perf::Event("%s", msg);
     // The driver's cache now holds every compile: on disk before the game starts (a crash later keeps it).
     banjo::renut_gpu::SavePipelineCacheNow("shaders prepared");
+    mk9::hitch::SetPhase("starting the game");
     done();
   }).detach();
 }

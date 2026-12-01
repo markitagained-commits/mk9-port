@@ -35,6 +35,29 @@ void Line(const char *text);
 // The app's memory footprint in MB (iOS: phys_footprint, what jetsam counts; elsewhere RSS), -1 unknown.
 int64_t FootprintMb();
 
+// build 9: what the app is doing, for the 1 s breadcrumb (logs/breadcrumb.txt, read at the next launch when the app
+// died) and the overlay. A static string ("preparing shaders", "game", ...); any thread.
+void SetPhase(const char* phase);
+const char* Phase();
+// build 9: a swap chain present (every present, the guest's frames and overlay-only ones); any thread.
+void CountPresent();
+uint64_t Presents();
+// build 9: game frames since start (OnGameFrame), for frames/s next to presents/s.
+uint64_t GameFrames();
+// build 9: set by the 1 s watcher from os_proc_available_memory (iOS): under 350 MB left before the app's limit
+// (logged; shown on the overlay). Read by anything that can wait for memory.
+void SetMemoryTight(bool tight);
+bool MemoryTight();
+
+// build 9 (iOS): the app is not active (home, app switcher, a call, Control Centre, a notification pulled down). The
+// game thread stops at its next Swap (mk9::hitch::WaitWhilePaused from the frame pacing) and nothing is presented
+// until the app is active again, so no GPU work is submitted in the background and the game resumes on the frame it
+// stopped at. Any thread.
+void SetAppPaused(bool paused);
+bool AppPaused();
+// Blocks the calling thread (the game thread, at its Swap) while the app is paused. Returns at once otherwise.
+void WaitWhilePaused();
+
 struct Totals {
   uint64_t hitches = 0;             // frames over the threshold
   uint64_t pipelines_built = 0;     // since start (workers included)

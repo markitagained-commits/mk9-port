@@ -29,6 +29,7 @@
 #include <rex/cvar.h>
 #include <plume_perf.h>
 #include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): the tester profiler's pacing time
+#include "renut_engine/perf/mk9_hitch.h"  // build 9: present count
 
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/gpu_profile.h"
@@ -749,6 +750,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     render_thread::WaitScope wait;
     presented = s.swap_chain->present(image_index, waits, 1);
   }
+  if (presented)
+    mk9::hitch::CountPresent();  // build 9: presents/s on the overlay, next to the game's frames/s
   if (!presented)
     s.resize_requested.store(true, std::memory_order_release);
 }
@@ -887,6 +890,9 @@ void Video::Present(const PresentImage *image) {
   auto &s = State();
   if (s.shutting_down.load(std::memory_order_acquire))
     return;
+  // build 9 (iOS): no AppPaused gate here: the game thread stops at its next Swap (sa2_renut_pacing.cpp), so at most
+  // the frame already recorded is submitted, while the app is still only inactive (iOS refuses GPU work only once it
+  // is in the background, which comes later). Overlay-only presents (below) stop at once.
   PaceToCap();
   std::lock_guard lock(s.mutex);
   if (!s.host_ready || s.shutting_down.load(std::memory_order_acquire))
@@ -913,7 +919,7 @@ void Video::Present(const PresentImage *image) {
 
 void Video::PresentOverlayOnly() {
   auto &s = State();
-  if (s.shutting_down.load(std::memory_order_acquire))
+  if (s.shutting_down.load(std::memory_order_acquire) || mk9::hitch::AppPaused())
     return;
   const int64_t now = NowMs();
   if (s.guest_ready &&

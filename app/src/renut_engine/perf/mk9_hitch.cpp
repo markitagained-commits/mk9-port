@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -33,6 +34,16 @@
 REXCVAR_DECLARE(int32_t, mk9_hitch_log_ms);  // mk9_frame_counter.cpp
 
 namespace mk9::hitch {
+namespace {
+std::atomic<const char*> g_phase{"starting"};
+std::atomic<uint64_t> g_presents{0};
+std::atomic<uint64_t> g_game_frames{0};
+std::atomic<bool> g_memory_tight{false};
+std::atomic<bool> g_app_paused{false};
+std::mutex g_pause_mutex;
+std::condition_variable g_pause_cv;
+}  // namespace
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -214,6 +225,7 @@ void OnRenderFrame(double busy_ms) {
 }
 
 void OnGameFrame(uint64_t frame_us, uint64_t frame_index) {
+  if (g_game_frames.fetch_add(1, std::memory_order_relaxed) == 0) SetPhase("game");
   if (!Enabled()) return;
   const uint64_t pipes = f_pipes.exchange(0, std::memory_order_relaxed);
   const uint64_t pipes_rt = f_pipes_rt.exchange(0, std::memory_order_relaxed);
@@ -276,6 +288,42 @@ void Line(const char* text) {
   std::snprintf(head, sizeof(head), "[%8.1f s] ", std::chrono::duration<double>(Clock::now() - w.start).count());
   std::lock_guard lock(w.mutex);
   w.lines.emplace_back(std::string(head) + text + "\n");
+}
+
+void SetPhase(const char* phase) {
+  const char* prev = g_phase.exchange(phase ? phase : "?", std::memory_order_relaxed);
+  if (prev != phase && phase) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "[phase] %s", phase);
+    Line(buf);
+  }
+}
+const char* Phase() { return g_phase.load(std::memory_order_relaxed); }
+void CountPresent() { g_presents.fetch_add(1, std::memory_order_relaxed); }
+uint64_t Presents() { return g_presents.load(std::memory_order_relaxed); }
+uint64_t GameFrames() { return g_game_frames.load(std::memory_order_relaxed); }
+void SetMemoryTight(bool tight) { g_memory_tight.store(tight, std::memory_order_relaxed); }
+bool MemoryTight() { return g_memory_tight.load(std::memory_order_relaxed); }
+
+void SetAppPaused(bool paused) {
+  {
+    std::lock_guard lock(g_pause_mutex);
+    g_app_paused.store(paused, std::memory_order_release);
+  }
+  if (!paused) g_pause_cv.notify_all();
+}
+bool AppPaused() { return g_app_paused.load(std::memory_order_acquire); }
+void WaitWhilePaused() {
+  if (!g_app_paused.load(std::memory_order_acquire)) return;
+  const auto since = Clock::now();
+  {
+    std::unique_lock lock(g_pause_mutex);
+    g_pause_cv.wait(lock, [] { return !g_app_paused.load(std::memory_order_acquire); });
+  }
+  char buf[96];
+  std::snprintf(buf, sizeof(buf), "[pause] game thread resumed after %.1f s paused",
+                std::chrono::duration<double>(Clock::now() - since).count());
+  Line(buf);
 }
 
 Totals GetTotals() {

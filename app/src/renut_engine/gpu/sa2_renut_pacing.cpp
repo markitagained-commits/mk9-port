@@ -16,9 +16,14 @@
 #include "renut_engine/gpu/sa2_renut_pacing.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <string>
 #include <thread>
+
+#if defined(__APPLE__)
+#include <mach/mach_time.h>  // build 9: mach_wait_until (precise kernel deadline, no spin)
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -37,12 +42,23 @@
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/display_sync.h"  // sa2-nx (2026-10-20): banjo_display_sync
 #include "renut_engine/gpu/guest/guest_memory.h"
+#include "renut_engine/perf/mk9_hitch.h"  // build 9: presentation interval changes in perf.txt
+#include "renut_engine/perf/mk9_perf.h"
 
 REXCVAR_DEFINE_BOOL(sa2_renut_vblank_pacing, true, "SA2",
                     "Renut's renderer (sa2_renderer = renut): each Swap is released at the game's presentation interval "
                     "(60 Hz refreshes), as the console's vertical blank paces the game; SA2's game speed follows its "
                     "frame rate. Off: the game runs as fast as the host renders (tests only)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// ios-port (build 9, owner: cinematics at 60 too): MK9 asks for D3DPRESENT_INTERVAL_TWO (30 fps) itself for its
+// real-time cinematics; that is the game's own lock, written into its Direct3D device. With this on, TWO is paced
+// as ONE (60 fps). Whether the cinematic's animation and audio stay in sync at 60 depends on whether MK9 advances them
+// by elapsed time or by frames, which has not been tested on a device yet: off by default, every interval change is
+// logged to perf.txt (with the time) so the cinematics that ask for 30 can be found and tried.
+REXCVAR_DEFINE_BOOL(mk9_interval_two_as_one, false, "MK9",
+                    "Pace the game's 30 fps presentation interval (D3DPRESENT_INTERVAL_TWO, real-time cinematics) at "
+                    "60 fps. Experimental: animation / audio sync at 60 is not verified");
 
 // The native renderer's relaxed vsync key (src/me/me_native_system.cpp), the player's setting.
 extern ::sa2::enh::Enhancement g_vsync_relaxed;
@@ -147,11 +163,41 @@ void SleepUntil(Clock::time_point t) {
 // sa2-nx (2026-10-20, banjo_display_sync): the last release taken from the display's refresh (steady_clock ns).
 uint64_t g_display_previous_ns = 0;
 
+namespace {
+bool two_as_one_now() {
+  static const bool on = REXCVAR_GET(mk9_interval_two_as_one);
+  return on;
+}
+}  // namespace
+
 void PaceSwap(uint32_t device_va) {
+  // build 9 (iOS): the app went inactive / to the background: the game stops here, on its Swap, until it is active
+  // again (no game frames, so no GPU work in the background); the pacing grid restarts after.
+  if (mk9::hitch::AppPaused()) {
+    mk9::hitch::WaitWhilePaused();
+    g_started = false;
+  }
   static const bool on = REXCVAR_GET(sa2_renut_vblank_pacing);
   if (!on || !device_va) return;
   const auto *interval_word = ::renut::gpu::GuestPtr<const be_u32>(device_va + kDeviceOffsetPresentationInterval);
-  const uint32_t refreshes = RefreshesPerFrame(interval_word ? uint32_t(*interval_word) : 1);
+  const uint32_t interval = interval_word ? uint32_t(*interval_word) : 1;
+  uint32_t refreshes = RefreshesPerFrame(interval);
+  {
+    // build 9: each change of the game's presentation interval, with the time, in perf.txt (which parts of the game
+    // ask for 30: real-time cinematics; movies are logged by the movie player).
+    static uint32_t last_interval = 0xFFFFFFFFu;
+    if (interval != last_interval) {
+      static const bool two_as_one = REXCVAR_GET(mk9_interval_two_as_one);
+      char line[160];
+      std::snprintf(line, sizeof(line), "[pacing] game presentation interval %u -> %u (%u refresh(es) a frame%s)",
+                    last_interval == 0xFFFFFFFFu ? 0u : last_interval, interval, refreshes,
+                    refreshes == 2 && two_as_one ? ", paced at 1: mk9_interval_two_as_one" : "");
+      mk9::perf::Event("%s", line);
+      mk9::hitch::Line(line);
+      last_interval = interval;
+    }
+    if (refreshes == 2 && two_as_one_now()) refreshes = 1;
+  }
   const auto now = Clock::now();
   // sa2-nx (2026-10-20, banjo_display_sync, Banjo's latency set): on the Switch the release follows the display's own
   // refresh (its vsync event) plus a measured phase, as late as the frame's image still makes the refresh, instead of

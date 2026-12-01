@@ -44,6 +44,7 @@
 #include <rex/system/xmemory.h>
 
 #include "renut_engine/perf/mk9_perf.h"  // android-port (vc8): movie events in logs/perf.txt
+#include "renut_engine/perf/mk9_hitch.h"  // build 9: the "movie" phase (breadcrumb)
 
 extern "C" {
 #include "libavcodec/avcodec.h"
@@ -340,6 +341,7 @@ REX_HOOK_RAW(sub_82D255C0) {  // Init
   REXLOG_INFO("[movie] {:08X}: {} {}x{} ({} bytes of private data) decoded by FFmpeg", table, codec->name, width, height,
               extra_n);
   mk9_renut_movie_open();  // android-port (vc9): textures.cpp re-checks every byte while a movie plays
+  mk9::hitch::SetPhase("movie (prerendered video)");
   g_getoutput_logged.store(0, std::memory_order_relaxed);  // android-port (vc12)
   mk9::perf::Event("movie codec %08X: %s %ux%u opened, decoded by FFmpeg", table, codec->name, width, height);
   if (Trace(n))
@@ -474,6 +476,7 @@ REX_HOOK_RAW(sub_82D25280) {  // Close
   }
   REXLOG_INFO("[movie] {:08X}: closed after {} frames in, {} out", table, d->frames_in, d->frames_out);
   mk9_renut_movie_close();  // android-port (vc9)
+  mk9::hitch::SetPhase("game");
   mk9::perf::Event("movie codec %08X: closed after %llu frames in, %llu out", table,
                    (unsigned long long)d->frames_in, (unsigned long long)d->frames_out);
   CallGuest(ctx, base, kPlayerUnregister, {d->player, Ld32(base, d->state + 4232)});
