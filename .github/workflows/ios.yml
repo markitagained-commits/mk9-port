@@ -17,7 +17,7 @@ on:
         default: true
       build_number:
         description: CFBundleVersion
-        default: '8'
+        default: '9'
         required: false
 
 permissions:

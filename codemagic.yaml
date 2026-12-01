@@ -129,7 +129,7 @@ workflows:
             -DRENUT_PREBUILT_HOST_SHADERS_DIR="$x/prebuilt/host_shaders" \
             -DSA2_PREBUILT_SHADER_DIR="$x/prebuilt/generated-shaders" \
             -DSA2_GLSLANG_VALIDATOR=/usr/bin/true -DRENUT_SHADER_DUMP_DIR="$x/prebuilt" \
-            -DMK9_IOS_BUILD_NUMBER="${MK9_BUILD_NUMBER:-8}" > cfg.log 2>&1 || { tail -60 cfg.log; exit 1; }
+            -DMK9_IOS_BUILD_NUMBER="${MK9_BUILD_NUMBER:-9}" > cfg.log 2>&1 || { tail -60 cfg.log; exit 1; }
           tail -5 cfg.log
 
       - name: Build (engine first, then the game code)
@@ -197,7 +197,7 @@ workflows:
           [ "${PUBLISH:-true}" = "true" ] || { echo "PUBLISH is not true; artifact only"; exit 0; }
           p=$(GH_TOKEN="$GH_TOKEN" gh api "repos/$PRIV_REPO" --jq .private)
           [ "$p" = "true" ] || { echo "not private, not uploading"; exit 1; }
-          tag="ios-$(date -u +%Y%m%d)-r${MK9_BUILD_NUMBER:-8}"
+          tag="ios-$(date -u +%Y%m%d)-r${MK9_BUILD_NUMBER:-9}"
           if GH_TOKEN="$GH_TOKEN" gh release view "$tag" -R "$PRIV_REPO" > /dev/null 2>&1; then tag="$tag-cm$BUILD_NUMBER"; fi
           GH_TOKEN="$GH_TOKEN" gh release create "$tag" build/ios/app-ios.ipa -R "$PRIV_REPO" --target "$CM_COMMIT" \
             --title "$tag" --notes "Unsigned iOS build (arm64, iOS 15+). Codemagic build $BUILD_NUMBER." --prerelease
